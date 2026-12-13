@@ -1,0 +1,525 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from .models import StockMetrics
+
+DB_PATH = Path(__file__).resolve().parent.parent / "data" / "alphalens.db"
+
+
+def _connect() -> sqlite3.Connection:
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(DB_PATH))
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db() -> None:
+    with _connect() as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS stock_cache (
+                ticker TEXT PRIMARY KEY,
+                payload TEXT NOT NULL,
+                is_live INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS watchlist (
+                ticker TEXT PRIMARY KEY,
+                target_price REAL,
+                note TEXT DEFAULT '',
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS analyst_snapshots (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ticker TEXT NOT NULL,
+                fiscal_year TEXT NOT NULL,
+                snapshot_date TEXT NOT NULL,
+                current_estimate REAL,
+                days_7_ago REAL,
+                days_30_ago REAL,
+                days_60_ago REAL,
+                days_90_ago REAL,
+                num_analysts INTEGER,
+                up_30d INTEGER,
+                down_30d INTEGER,
+                retrieved_at TEXT NOT NULL,
+                UNIQUE(ticker, fiscal_year, snapshot_date)
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS research_notes (
+                ticker TEXT PRIMARY KEY,
+                status TEXT NOT NULL DEFAULT '未評估',
+                catalyst_score REAL,
+                catalyst_note TEXT DEFAULT '',
+                moat_score REAL,
+                moat_note TEXT DEFAULT '',
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS biweekly_cycles (
+                cycle_id TEXT PRIMARY KEY,
+                start_date TEXT NOT NULL,
+                next_date TEXT NOT NULL,
+                alphalens_version TEXT NOT NULL,
+                lawrence_version TEXT NOT NULL,
+                weights_json TEXT NOT NULL,
+                universe_count INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS biweekly_snapshots (
+                cycle_id TEXT NOT NULL,
+                ticker TEXT NOT NULL,
+                gics_sector TEXT NOT NULL,
+                sector_rank INTEGER,
+                eligible INTEGER NOT NULL DEFAULT 0,
+                alphalens_score REAL,
+                lawrence_score REAL,
+                growth_score REAL,
+                quality_score REAL,
+                valuation_score REAL,
+                revision_score REAL,
+                moat_score REAL,
+                fair_value REAL,
+                margin_of_safety REAL,
+                completeness_pct REAL,
+                PRIMARY KEY (cycle_id, ticker)
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS saved_filters (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                filters_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS update_logs (
+                ticker TEXT PRIMARY KEY,
+                last_status TEXT NOT NULL,
+                last_error TEXT,
+                last_attempt_at TEXT NOT NULL,
+                last_success_at TEXT
+            )
+            """
+        )
+
+        # Preserve existing watchlist; only seed defaults if completely empty
+        count = conn.execute("SELECT COUNT(*) FROM watchlist").fetchone()[0]
+        if count == 0:
+            now = datetime.now(timezone.utc).isoformat()
+            defaults = [
+                ("AAPL", 215.0, "生態系護城河與強勁自由現金流"),
+                ("MSFT", 410.0, "雲端 Azure 與企業 AI 訂閱成長"),
+                ("NVDA", 125.0, "AI 算力核心受惠股，留意估值波動"),
+                ("GOOGL", 175.0, "搜尋與雲端雙引擎，估值相對合理"),
+            ]
+            conn.executemany(
+                "INSERT OR IGNORE INTO watchlist (ticker, target_price, note, created_at) VALUES (?, ?, ?, ?)",
+                [(t, p, n, now) for t, p, n in defaults],
+            )
+        conn.commit()
+
+
+def save_stock_cache(stock: StockMetrics, is_live: bool = True) -> None:
+    now = datetime.now(timezone.utc).isoformat()
+    stock.updated_at = now
+    payload = stock.model_dump_json()
+    with _connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO stock_cache (ticker, payload, is_live, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(ticker) DO UPDATE SET
+                payload = excluded.payload,
+                is_live = excluded.is_live,
+                updated_at = excluded.updated_at
+            """,
+            (stock.ticker.upper(), payload, 1 if is_live else 0, now),
+        )
+        conn.commit()
+
+
+def load_cached_stock(ticker: str) -> Optional[Dict[str, Any]]:
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT ticker, payload, is_live, updated_at FROM stock_cache WHERE ticker = ?",
+            (ticker.upper(),),
+        ).fetchone()
+        if not row:
+            return None
+        try:
+            stock = StockMetrics.model_validate_json(row["payload"])
+        except Exception:
+            return None
+        return {
+            "stock": stock,
+            "is_live": bool(row["is_live"]),
+            "updated_at": row["updated_at"],
+        }
+
+
+def load_all_cached_stocks() -> Dict[str, StockMetrics]:
+    result: Dict[str, StockMetrics] = {}
+    with _connect() as conn:
+        rows = conn.execute("SELECT ticker, payload FROM stock_cache").fetchall()
+        for row in rows:
+            try:
+                result[row["ticker"]] = StockMetrics.model_validate_json(row["payload"])
+            except Exception:
+                continue
+    return result
+
+
+def record_update_log(ticker: str, ok: bool, error: Optional[str] = None) -> None:
+    now = datetime.now(timezone.utc).isoformat()
+    t = ticker.upper().strip()
+    with _connect() as conn:
+        existing = conn.execute("SELECT last_success_at FROM update_logs WHERE ticker = ?", (t,)).fetchone()
+        last_success = now if ok else (existing["last_success_at"] if existing else None)
+        conn.execute(
+            """
+            INSERT INTO update_logs (ticker, last_status, last_error, last_attempt_at, last_success_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(ticker) DO UPDATE SET
+                last_status = excluded.last_status,
+                last_error = excluded.last_error,
+                last_attempt_at = excluded.last_attempt_at,
+                last_success_at = excluded.last_success_at
+            """,
+            (t, "ok" if ok else "failed", error, now, last_success),
+        )
+        conn.commit()
+
+
+def get_update_logs() -> Dict[str, Dict[str, Any]]:
+    with _connect() as conn:
+        rows = conn.execute("SELECT * FROM update_logs").fetchall()
+        return {r["ticker"]: dict(r) for r in rows}
+
+
+def save_analyst_snapshot(
+    ticker: str,
+    fiscal_year: str,
+    current_estimate: Optional[float],
+    days_7_ago: Optional[float],
+    days_30_ago: Optional[float],
+    days_60_ago: Optional[float],
+    days_90_ago: Optional[float],
+    num_analysts: Optional[int],
+    up_30d: Optional[int],
+    down_30d: Optional[int],
+) -> None:
+    if current_estimate is None:
+        return
+    now = datetime.now(timezone.utc)
+    snap_date = now.strftime("%Y-%m-%d")
+    with _connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO analyst_snapshots (
+                ticker, fiscal_year, snapshot_date, current_estimate,
+                days_7_ago, days_30_ago, days_60_ago, days_90_ago,
+                num_analysts, up_30d, down_30d, retrieved_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(ticker, fiscal_year, snapshot_date) DO UPDATE SET
+                current_estimate = excluded.current_estimate,
+                days_7_ago = excluded.days_7_ago,
+                days_30_ago = excluded.days_30_ago,
+                days_60_ago = excluded.days_60_ago,
+                days_90_ago = excluded.days_90_ago,
+                num_analysts = excluded.num_analysts,
+                up_30d = excluded.up_30d,
+                down_30d = excluded.down_30d,
+                retrieved_at = excluded.retrieved_at
+            """,
+            (
+                ticker.upper(),
+                fiscal_year,
+                snap_date,
+                current_estimate,
+                days_7_ago,
+                days_30_ago,
+                days_60_ago,
+                days_90_ago,
+                num_analysts,
+                up_30d,
+                down_30d,
+                now.isoformat(),
+            ),
+        )
+        conn.commit()
+
+
+def list_analyst_snapshots(ticker: str, limit: int = 12) -> List[Dict[str, Any]]:
+    with _connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT snapshot_date, fiscal_year, current_estimate, days_7_ago, days_30_ago, days_60_ago, days_90_ago, num_analysts, up_30d, down_30d
+            FROM analyst_snapshots
+            WHERE ticker = ?
+            ORDER BY snapshot_date DESC
+            LIMIT ?
+            """,
+            (ticker.upper(), limit),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_research_note(ticker: str) -> Dict[str, Any]:
+    t = ticker.upper().strip()
+    with _connect() as conn:
+        row = conn.execute("SELECT * FROM research_notes WHERE ticker = ?", (t,)).fetchone()
+        if row:
+            return dict(row)
+    return {
+        "ticker": t,
+        "status": "未評估",
+        "catalyst_score": None,
+        "catalyst_note": "",
+        "moat_score": None,
+        "moat_note": "",
+        "updated_at": None,
+    }
+
+
+def list_all_research_notes() -> Dict[str, Dict[str, Any]]:
+    with _connect() as conn:
+        rows = conn.execute("SELECT * FROM research_notes").fetchall()
+        return {r["ticker"]: dict(r) for r in rows}
+
+
+def upsert_research_note(
+    ticker: str,
+    status: Optional[str] = None,
+    catalyst_score: Optional[float] = None,
+    catalyst_note: Optional[str] = None,
+    moat_score: Optional[float] = None,
+    moat_note: Optional[str] = None,
+) -> Dict[str, Any]:
+    t = ticker.upper().strip()
+    now = datetime.now(timezone.utc).isoformat()
+    curr = get_research_note(t)
+    new_status = status if status is not None else curr["status"]
+    new_cs = catalyst_score if catalyst_score is not None else curr["catalyst_score"]
+    new_cn = catalyst_note if catalyst_note is not None else curr["catalyst_note"]
+    new_ms = moat_score if moat_score is not None else curr["moat_score"]
+    new_mn = moat_note if moat_note is not None else curr["moat_note"]
+
+    with _connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO research_notes (ticker, status, catalyst_score, catalyst_note, moat_score, moat_note, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(ticker) DO UPDATE SET
+                status = excluded.status,
+                catalyst_score = excluded.catalyst_score,
+                catalyst_note = excluded.catalyst_note,
+                moat_score = excluded.moat_score,
+                moat_note = excluded.moat_note,
+                updated_at = excluded.updated_at
+            """,
+            (t, new_status, new_cs, new_cn, new_ms, new_mn, now),
+        )
+        conn.commit()
+    return get_research_note(t)
+
+
+def save_biweekly_cycle(
+    rows: List[Dict[str, Any]],
+    alphalens_version: str,
+    lawrence_version: str,
+    weights: Dict[str, Any],
+    cycle_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    now = datetime.now(timezone.utc)
+    start_date = now.strftime("%Y-%m-%d")
+    next_date = (now + timedelta(days=14)).strftime("%Y-%m-%d")
+    cid = cycle_id or f"CYCLE-{now.strftime('%Y%m%d-%H%M%S')}"
+    with _connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO biweekly_cycles (cycle_id, start_date, next_date, alphalens_version, lawrence_version, weights_json, universe_count, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(cycle_id) DO UPDATE SET
+                universe_count = excluded.universe_count,
+                weights_json = excluded.weights_json
+            """,
+            (cid, start_date, next_date, alphalens_version, lawrence_version, json.dumps(weights, ensure_ascii=False), len(rows), now.isoformat()),
+        )
+        conn.execute("DELETE FROM biweekly_snapshots WHERE cycle_id = ?", (cid,))
+        conn.executemany(
+            """
+            INSERT INTO biweekly_snapshots (
+                cycle_id, ticker, gics_sector, sector_rank, eligible,
+                alphalens_score, lawrence_score, growth_score, quality_score,
+                valuation_score, revision_score, moat_score,
+                fair_value, margin_of_safety, completeness_pct
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    cid,
+                    r["ticker"],
+                    r["gics_sector"],
+                    r.get("sector_rank"),
+                    1 if r.get("eligible") else 0,
+                    r.get("alphalens_score"),
+                    r.get("lawrence_score"),
+                    r.get("growth_score"),
+                    r.get("quality_score"),
+                    r.get("valuation_score"),
+                    r.get("revision_score"),
+                    r.get("moat_score"),
+                    r.get("fair_value"),
+                    r.get("margin_of_safety"),
+                    r.get("completeness_pct"),
+                )
+                for r in rows
+            ],
+        )
+        conn.commit()
+    return {"cycle_id": cid, "start_date": start_date, "next_date": next_date, "universe_count": len(rows)}
+
+
+def list_biweekly_cycles() -> List[Dict[str, Any]]:
+    with _connect() as conn:
+        rows = conn.execute("SELECT * FROM biweekly_cycles ORDER BY created_at DESC LIMIT 26").fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            try:
+                d["weights"] = json.loads(d.pop("weights_json", "{}"))
+            except Exception:
+                d["weights"] = {}
+            out.append(d)
+        return out
+
+
+def load_cycle_snapshots(cycle_id: str) -> Dict[str, Dict[str, Any]]:
+    with _connect() as conn:
+        rows = conn.execute("SELECT * FROM biweekly_snapshots WHERE cycle_id = ?", (cycle_id,)).fetchall()
+        return {r["ticker"]: dict(r) for r in rows}
+
+
+def list_saved_filters() -> List[Dict[str, Any]]:
+    with _connect() as conn:
+        rows = conn.execute("SELECT * FROM saved_filters ORDER BY created_at DESC").fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["filters"] = json.loads(d.pop("filters_json", "{}"))
+            out.append(d)
+        return out
+
+
+def save_custom_filter(name: str, filters: Dict[str, Any]) -> Dict[str, Any]:
+    now = datetime.now(timezone.utc).isoformat()
+    with _connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO saved_filters (name, filters_json, created_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(name) DO UPDATE SET filters_json = excluded.filters_json, created_at = excluded.created_at
+            """,
+            (name.strip(), json.dumps(filters, ensure_ascii=False), now),
+        )
+        conn.commit()
+        row = conn.execute("SELECT * FROM saved_filters WHERE name = ?", (name.strip(),)).fetchone()
+        d = dict(row)
+        d["filters"] = json.loads(d.pop("filters_json", "{}"))
+        return d
+
+
+def delete_saved_filter(filter_id: int) -> bool:
+    with _connect() as conn:
+        cur = conn.execute("DELETE FROM saved_filters WHERE id = ?", (filter_id,))
+        conn.commit()
+        return cur.rowcount > 0
+
+
+def list_watchlist() -> List[Dict[str, Any]]:
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT ticker, target_price, note, created_at FROM watchlist ORDER BY created_at DESC"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def upsert_watchlist(ticker: str, target_price: Optional[float] = None, note: str = "") -> Dict[str, Any]:
+    t = ticker.upper().strip()
+    now = datetime.now(timezone.utc).isoformat()
+    with _connect() as conn:
+        existing = conn.execute("SELECT ticker FROM watchlist WHERE ticker = ?", (t,)).fetchone()
+        if existing:
+            conn.execute(
+                "UPDATE watchlist SET target_price = ?, note = ? WHERE ticker = ?",
+                (target_price, note or "", t),
+            )
+        else:
+            conn.execute(
+                "INSERT INTO watchlist (ticker, target_price, note, created_at) VALUES (?, ?, ?, ?)",
+                (t, target_price, note or "", now),
+            )
+        conn.commit()
+        row = conn.execute(
+            "SELECT ticker, target_price, note, created_at FROM watchlist WHERE ticker = ?", (t,)
+        ).fetchone()
+        return dict(row)
+
+
+def update_watchlist_item(ticker: str, target_price: Optional[float], note: Optional[str]) -> Optional[Dict[str, Any]]:
+    t = ticker.upper().strip()
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT ticker, target_price, note, created_at FROM watchlist WHERE ticker = ?", (t,)
+        ).fetchone()
+        if not row:
+            return None
+        new_tp = target_price if target_price is not None else row["target_price"]
+        new_note = note if note is not None else row["note"]
+        conn.execute(
+            "UPDATE watchlist SET target_price = ?, note = ? WHERE ticker = ?",
+            (new_tp, new_note, t),
+        )
+        conn.commit()
+        updated = conn.execute(
+            "SELECT ticker, target_price, note, created_at FROM watchlist WHERE ticker = ?", (t,)
+        ).fetchone()
+        return dict(updated)
+
+
+def remove_watchlist(ticker: str) -> bool:
+    t = ticker.upper().strip()
+    with _connect() as conn:
+        cur = conn.execute("DELETE FROM watchlist WHERE ticker = ?", (t,))
+        conn.commit()
+        return cur.rowcount > 0

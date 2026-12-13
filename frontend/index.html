@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="zh-Hant" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#090e1a" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="AlphaLens" />
+  <title>AlphaLens — 美股基本面分析與選股平台</title>
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/static/icons/apple-touch-icon.png" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&family=Noto+Sans+TC:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261212v2" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Navigation -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand" id="brand-home" role="button" tabindex="0">
+          <div class="brand-logo">
+            <svg viewBox="0 0 28 28" width="24" height="24" fill="none">
+              <rect x="2" y="2" width="24" height="24" rx="7" fill="url(#logoGrad)" />
+              <path d="M7.5 18.5L12 13L15.5 16L20.5 9.5" stroke="#ffffff" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" />
+              <circle cx="20.5" cy="9.5" r="2" fill="#38f8c4" />
+              <defs>
+                <linearGradient id="logoGrad" x1="2" y1="2" x2="26" y2="26" gradientUnits="userSpaceOnUse">
+                  <stop stop-color="#3b82f6" />
+                  <stop offset="1" stop-color="#06b6d4" />
+                </linearGradient>
+              </defs>
+            </svg>
+          </div>
+          <div class="brand-text">
+            <span class="brand-name">AlphaLens</span>
+            <span class="brand-tag">US Equity Fundamentals v2</span>
+          </div>
+        </div>
+
+        <nav class="nav-tabs" aria-label="主要導覽">
+          <button class="nav-tab active" data-view="screener">選股篩選器</button>
+          <button class="nav-tab" data-view="detail">個股深度分析</button>
+          <button class="nav-tab" data-view="industry">產業 Top 10</button>
+          <button class="nav-tab" data-view="compare">
+            多股比較
+            <span class="nav-badge" id="compare-count-badge">3</span>
+          </button>
+          <button class="nav-tab" data-view="quality">數據品質</button>
+          <button class="nav-tab" data-view="biweekly">雙週研究</button>
+          <button class="nav-tab" data-view="watchlist">
+            自選股
+            <span class="nav-badge" id="watchlist-count-badge">0</span>
+          </button>
+        </nav>
+      </div>
+
+      <div class="topbar-right">
+        <form id="global-ticker-form" class="ticker-search" autocomplete="off">
+          <svg class="search-icon" viewBox="0 0 20 20" width="16" height="16" fill="none">
+            <circle cx="9" cy="9" r="6" stroke="currentColor" stroke-width="1.8" />
+            <path d="M13.8 13.8L17.5 17.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+          </svg>
+          <input
+            type="text"
+            id="global-ticker-input"
+            placeholder="查詢任意美股代號 (如 NVDA, CRWD)..."
+            aria-label="查詢美股代號"
+          />
+          <button type="submit" class="btn-search-go" title="從 SEC EDGAR + Yahoo Finance 即時抓取並分析">分析</button>
+        </form>
+
+        <span class="conn-pill" id="conn-status-pill" title="本機後端與資料同步狀態">
+          <span class="sync-dot" id="conn-dot"></span>
+          <span id="conn-label">後端連線中</span>
+        </span>
+
+        <button class="btn btn-outline btn-sm" id="install-pwa-btn" title="將 AlphaLens 安裝為獨立桌面 / 主畫面 App">
+          <span>安裝 App</span>
+        </button>
+
+        <button class="btn btn-outline btn-sm" id="sync-yahoo-btn" title="同步 SEC EDGAR 官方財報、分析員共識與 Yahoo Finance 即時報價">
+          <span class="sync-dot" id="sync-dot"></span>
+          <span id="sync-btn-label">同步 SEC + 即時</span>
+        </button>
+
+        <button class="btn-icon" id="theme-toggle-btn" title="切換深色 / 淺色主題" aria-label="切換主題">
+          <svg id="theme-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="12" cy="12" r="5" />
+            <path d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42" />
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Dynamic View -->
+    <main class="main-content" id="main-content">
+      <div class="loading-shell">
+        <div class="spinner"></div>
+        <p>正在載入 AlphaLens 基本面研究平台...</p>
+      </div>
+    </main>
+
+    <!-- Footer -->
+    <footer class="app-footer">
+      <span>AlphaLens 美股基本面分析與選股平台 v2 · SEC EDGAR 10-K/10-Q/20-F 官方財報 ＋ Yahoo Finance 即時報價與分析員共識</span>
+      <span>本平台基本面評分、Lawrence 雙週模型與 DCF 估值僅供投資研究參考，不構成任何投資建議。</span>
+    </footer>
+  </div>
+
+  <!-- Generic Inspector Modal (Score Breakdown / Provenance / Batch Add) -->
+  <div id="inspector-modal" class="modal-backdrop" hidden>
+    <div class="modal-card modal-wide" role="dialog" aria-modal="true">
+      <div class="modal-header">
+        <div>
+          <h3 id="inspector-modal-title" style="font-size:16px;font-weight:800">明細檢視</h3>
+          <p id="inspector-modal-sub" style="font-size:12px;color:var(--text-secondary)"></p>
+        </div>
+        <button class="btn-icon" id="inspector-modal-close" aria-label="關閉">✕</button>
+      </div>
+      <div class="modal-body" id="inspector-modal-body"></div>
+      <div class="modal-footer">
+        <button class="btn btn-outline btn-sm" id="inspector-modal-ok">關閉</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- PWA Install Guide Modal -->
+  <div id="pwa-modal" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="pwa-modal-title">
+      <div class="modal-header">
+        <div style="display:flex;align-items:center;gap:10px">
+          <img src="/static/icons/icon-192.png" alt="AlphaLens" width="36" height="36" style="border-radius:9px" />
+          <div>
+            <h3 id="pwa-modal-title" style="font-size:16px;font-weight:800">安裝 AlphaLens 為獨立 App</h3>
+            <p style="font-size:12px;color:var(--text-secondary)">安裝後可由 Dock、應用程式列表或主畫面直接開啟獨立視窗</p>
+          </div>
+        </div>
+        <button class="btn-icon" id="pwa-modal-close" aria-label="關閉">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="pwa-step">
+          <strong>macOS / Windows Chrome / Edge</strong>
+          <p>點擊網址列右側的「安裝圖示」，或於瀏覽器選單點「安裝網頁成為應用程式」。</p>
+        </div>
+        <div class="pwa-step">
+          <strong>macOS Safari</strong>
+          <p>點擊選單列「檔案 (File) → 加入 Dock (Add to Dock)」。</p>
+        </div>
+        <div class="pwa-step">
+          <strong>iPhone / iPad Safari</strong>
+          <p>點擊底部「分享」按鈕，選擇「加入主畫面 (Add to Home Screen)」。</p>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-primary btn-sm" id="pwa-native-install-btn" hidden>立即一鍵安裝</button>
+        <button class="btn btn-outline btn-sm" id="pwa-modal-ok">我知道了</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast & Tooltip -->
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+  <div id="chart-tooltip" class="chart-tooltip" hidden></div>
+
+  <script type="module" src="/static/js/app.js?v=20261212v2"></script>
+</body>
+</html>
