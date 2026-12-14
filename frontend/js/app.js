@@ -1,4 +1,4 @@
-import { api } from "./api.js?v=20261213v4";
+import { api } from "./api.js?v=20261213v5";
 import {
   attachTooltipListeners,
   getCompareColor,
@@ -6,7 +6,7 @@ import {
   renderRadarChart,
   renderScoreRing,
   renderValuationBandChart,
-} from "./charts.js?v=20261213v4";
+} from "./charts.js?v=20261213v5";
 import {
   DQ_STATUS_META,
   PILLAR_META,
@@ -20,7 +20,7 @@ import {
   scoreColor,
   sectorLabel,
   valStatusClass,
-} from "./formatters.js?v=20261213v4";
+} from "./formatters.js?v=20261213v5";
 
 const state = {
   view: "screener", // screener | detail | industry | compare | quality | biweekly | watchlist
@@ -61,6 +61,7 @@ const state = {
   biweeklyData: null,
   watchlistItems: [],
   watchlistSet: new Set(),
+  storageInfo: null,
   syncing: false,
 };
 
@@ -169,6 +170,7 @@ async function checkBackendConnection() {
   const lbl = document.getElementById("conn-label");
   try {
     const h = await api.health();
+    state.storageInfo = h.storage || null;
     updateSyncIndicator(h.sync_state, h.sec_verified_count, h.universe_size);
   } catch {
     if (dot) dot.style.background = "var(--red)";
@@ -444,6 +446,17 @@ function renderScreenerView() {
       </div>
     </div>
 
+    ${
+      state.storageInfo?.warning
+        ? `<div class="warn-banner" style="margin-bottom:14px"><strong>⚠ 儲存持久性提醒：</strong>${escapeHtml(state.storageInfo.warning)}</div>`
+        : ""
+    }
+    ${
+      data.total_universe === 0
+        ? `<div class="warn-banner" style="margin-bottom:14px"><strong>資料庫目前尚無股票（正式模式）：</strong>系統不自動灌入 FY2024 樣板數據；請點擊右上角「批量匯入代號」或使用指令匯入您的研究股池。</div>`
+        : ""
+    }
+
     <div class="kpi-strip">
       <div class="kpi-card">
         <span class="kpi-label">符合條件 / 目前研究股池</span>
@@ -691,12 +704,12 @@ function renderScreenerView() {
 
   document.getElementById("open-batch-add-btn")?.addEventListener("click", () => {
     openInspectorModal(
-      "批量匯入美股代號",
-      "一次輸入多個美股代號（以逗號、空白或換行分隔，最多 20 檔），系統自動抓取 SEC EDGAR 官方財報與 Yahoo 共識",
+      "批量匯入美股代號 / CSV（自動分批）",
+      "支援逗號／空白／換行代號、板塊清單（Sector | T1 T2...）或 CSV；後端自動每 20 檔分批抓取、去重並支援失敗重試，不覆蓋手動研究筆記",
       `
-        <textarea id="batch-tickers-textarea" rows="4" placeholder="例如：\nCRWD, PANW, ISRG, INTU, NOW\nLLY, COST, UNH" style="width:100%;padding:10px;border-radius:10px;border:1px solid var(--border);background:var(--bg-input);color:var(--text-primary);font-family:JetBrains Mono, monospace;font-size:13px"></textarea>
+        <textarea id="batch-tickers-textarea" rows="6" placeholder="例如：\nTechnology | NVDA AVGO TSM MSFT\n或直接貼上 CSV / 代號清單..." style="width:100%;padding:10px;border-radius:10px;border:1px solid var(--border);background:var(--bg-input);color:var(--text-primary);font-family:JetBrains Mono, monospace;font-size:13px"></textarea>
         <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:10px">
-          <button class="btn btn-primary btn-sm" id="run-batch-add-btn">開始批量抓取</button>
+          <button class="btn btn-primary btn-sm" id="run-batch-add-btn">開始自動分批匯入</button>
         </div>
       `
     );

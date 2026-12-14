@@ -1,4 +1,4 @@
-const CACHE_NAME = "alphalens-pwa-v7";
+const CACHE_NAME = "alphalens-pwa-v8";
 const SHELL_ASSETS = [
   "/",
   "/manifest.webmanifest",

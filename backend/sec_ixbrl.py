@@ -223,6 +223,7 @@ _CAPEX_PATTERNS = [
     r"purchases? of property(?:,| and| &)?(?: plant(?:,| and| &)?)? equipment",
     r"additions? to property(?:,| and| &)?(?: plant(?:,| and| &)?)? equipment",
     r"capital expenditures?",
+    r"plant and equipment expenditures?",
     r"payments? (?:to acquire|for) property(?:,| and| &)?(?: plant(?:,| and| &)?)? equipment",
     r"acquisition of property(?:,| and| &)?(?: plant(?:,| and| &)?)? equipment",
     r"expenditures? for property(?:,| and| &)?(?: plant(?:,| and| &)?)? equipment",
@@ -236,6 +237,7 @@ _CAPEX_EXCLUDE = [
     "sales of",
     "depreciation",
     "incurred but not yet paid",
+    "accounts payable",
     "accrued",
     "non-cash",
     "noncash",
@@ -359,9 +361,10 @@ def extract_10k_cashflow_fallback(
 
             if not ocf_out and _match_label(label, _OCF_PATTERNS):
                 ocf_out.update(mapped)
-            elif not capex_out and _match_label(label, _CAPEX_PATTERNS, excludes=_CAPEX_EXCLUDE):
-                # CapEx magnitude is always positive outflow
-                capex_out.update({yr: abs(val) for yr, val in mapped.items()})
+            elif _match_label(label, _CAPEX_PATTERNS, excludes=_CAPEX_EXCLUDE):
+                # Sum utility + non-utility plant & equipment lines if issuer splits them on the Cash Flow Statement
+                for yr, val in mapped.items():
+                    capex_out[yr] = capex_out.get(yr, 0.0) + abs(val)
 
         if ocf_out or capex_out:
             return {

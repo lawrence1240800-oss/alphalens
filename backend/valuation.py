@@ -126,10 +126,15 @@ def compute_valuation(stock: StockMetrics, params: Optional[DCFRequest] = None) 
     if params is None:
         params = default_dcf_assumptions(stock)
 
-    price = stock.price
+    price = stock.price if (stock.price is not None and stock.price > 0) else 0.0
     gics = normalize_gics_sector(stock.gics_sector or stock.sector)
     is_fin = is_financial_sector(gics)
+    is_reit = gics == "Real Estate" or "reit" in (stock.industry or "").lower()
     warnings: List[str] = []
+    if is_reit:
+        warnings.append("REIT／房地產標的受大額不動產折舊影響，GAAP EPS 與傳統工業 FCF 口徑偏保守，建議搭配 FFO／AFFO 人工覆核（本系統維持原有統一門檻，不自行調降標準）。")
+    if stock.is_multi_class:
+        warnings.append("多股類結構標的（如 Class A/B/C），每股盈利與總市值口徑已依直接發行人口徑核對，必要時請人工覆核各股類股數。")
 
     # Consistent diluted shares in USD/ADR units
     implied_shares = (stock.market_cap / price) if (stock.market_cap and price > 0) else None
@@ -203,7 +208,7 @@ def compute_valuation(stock: StockMetrics, params: Optional[DCFRequest] = None) 
     scenarios: List[DCFScenario] = []
     sensitivity_matrix: Dict[str, Any] = {}
 
-    if applicable and start_cf and start_cf > 0 and shares and shares > 0:
+    if applicable and price > 0 and start_cf and start_cf > 0 and shares and shares > 0:
         rev_latest = stock.historical[-1].revenue if stock.historical else None
         tot_cash = stock.total_cash or 0.0
         excess_cash = max(0.0, tot_cash - (rev_latest or 0.0) * 0.02)

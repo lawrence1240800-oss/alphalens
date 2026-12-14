@@ -16,7 +16,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import consensus_store
+from . import consensus_store, importer
 from .ai_research import generate_ai_research_suggestion
 from .gics import GICS_SECTORS, GICS_ZH, normalize_gics_sector
 from .lawrence_score import LAWRENCE_CONFIG, LAWRENCE_VERSION, compute_lawrence_score
@@ -38,15 +38,20 @@ from .sec_edgar import fallback_quality_diagnostics
 from .storage import (
     delete_saved_filter,
     get_ai_suggestion,
+    get_import_job,
+    get_private_research_link,
     get_research_note,
+    get_storage_info,
     get_update_logs,
     init_db,
     list_all_research_notes,
     list_biweekly_cycles,
+    list_import_jobs,
     list_saved_filters,
     list_watchlist,
     load_cached_stock,
     load_cycle_snapshots,
+    load_universe_registry,
     remove_watchlist,
     save_ai_suggestion,
     save_biweekly_cycle,
@@ -241,14 +246,21 @@ PRESET_STRATEGIES: List[Dict[str, Any]] = [
 @app.get("/api/health")
 def health() -> Dict[str, Any]:
     u = get_universe()
+    reg = load_universe_registry()
     sec_c = sum(1 for s in u if s.quality and s.quality.sec_verified)
     mcap_c = sum(1 for s in u if s.market_cap is not None and not s.is_seed_template)
+    seed_c = sum(1 for s in u if s.is_seed_template)
+    live_c = sum(1 for s in u if not s.is_seed_template and s.price is not None)
     return {
         "status": "ok",
-        "version": "2.2.0",
+        "version": "2.3.0",
         "universe_size": len(u),
+        "registered_universe_count": len(reg),
+        "live_stock_count": live_c,
+        "seed_template_count": seed_c,
         "sec_verified_count": sec_c,
         "mcap_verified_count": mcap_c,
+        "storage": get_storage_info(),
         "sync_state": get_sync_state(),
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
@@ -416,25 +428,96 @@ def refresh_market_data(
 @app.post("/api/batch-add")
 def batch_add_stocks(payload: Dict[str, Any]) -> Dict[str, Any]:
     raw_text = str(payload.get("tickers", ""))
-    tokens = [
-        _normalize_symbol(tok)
-        for tok in raw_text.replace("\n", ",").replace(" ", ",").replace(";", ",").split(",")
-        if tok.strip()
-    ]
-    unique: List[str] = []
-    for t in tokens:
-        if t and t not in unique:
-            unique.append(t)
-    if not unique:
+    if not raw_text.strip():
         raise HTTPException(status_code=400, detail="請輸入至少一個美股代號")
-    succeeded, failed = refresh_universe(tickers=unique[:20], max_workers=3)
+    job = importer.execute_batch_import(
+        raw_text,
+        fetch_data=True,
+        chunk_size=20,
+        import_source="batch_add",
+    )
     return {
-        "requested": len(unique[:20]),
-        "succeeded_count": len(succeeded),
-        "failed_count": len(failed),
-        "succeeded": succeeded,
-        "failed": failed,
+        "job_id": job["job_id"],
+        "requested": job["total_count"],
+        "succeeded_count": job["succeeded_count"] + job["partial_count"],
+        "partial_count": job["partial_count"],
+        "failed_count": job["failed_count"],
+        "succeeded": [x["ticker"] for x in job["items"] if x["fetch_status"] in ("succeeded", "partial")],
+        "failed": [{"ticker": x["ticker"], "error": x["error"]} for x in job["items"] if x["fetch_status"] == "failed"],
     }
+
+
+# =========================================================
+# P1: GENERIC CSV / BATCH IMPORTER (DRY-RUN, AUTO-CHUNK, RESUME)
+# =========================================================
+@app.post("/api/import/dry-run")
+def api_import_dry_run(payload: Dict[str, Any]) -> Dict[str, Any]:
+    raw_text = str(payload.get("text") or payload.get("csv") or "")
+    if not raw_text.strip():
+        raise HTTPException(status_code=400, detail="請提供匯入名單或 CSV 內容")
+    return importer.dry_run_import(
+        raw_text,
+        default_review_date=str(payload.get("review_date") or ""),
+        default_updated_date=str(payload.get("updated_date") or ""),
+        import_source=str(payload.get("import_source") or "batch_import"),
+    )
+
+
+@app.post("/api/import/run")
+def api_import_run(
+    payload: Dict[str, Any],
+    x_private_token: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
+    raw_text = str(payload.get("text") or payload.get("csv") or "")
+    if not raw_text.strip():
+        raise HTTPException(status_code=400, detail="請提供匯入名單或 CSV 內容")
+    priv_expected = os.environ.get("ALPHALENS_PRIVATE_TOKEN", "").strip()
+    allow_private = bool(priv_expected and (x_private_token or "").strip() == priv_expected)
+    return importer.execute_batch_import(
+        raw_text,
+        default_review_date=str(payload.get("review_date") or ""),
+        default_updated_date=str(payload.get("updated_date") or ""),
+        import_source=str(payload.get("import_source") or "batch_import"),
+        fetch_data=bool(payload.get("fetch_data", True)),
+        chunk_size=int(payload.get("chunk_size") or 20),
+        allow_private_links=allow_private,
+    )
+
+
+@app.get("/api/import/jobs")
+def api_list_import_jobs() -> Dict[str, Any]:
+    return {"items": list_import_jobs(limit=15)}
+
+
+@app.get("/api/import/jobs/{job_id}")
+def api_get_import_job(job_id: str) -> Dict[str, Any]:
+    job = get_import_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="找不到此匯入工作")
+    return job
+
+
+@app.post("/api/import/jobs/{job_id}/retry-failed")
+def api_retry_import_job(job_id: str) -> Dict[str, Any]:
+    job = importer.retry_failed_import_job(job_id, chunk_size=20)
+    if not job:
+        raise HTTPException(status_code=404, detail="找不到此匯入工作")
+    return job
+
+
+@app.get("/api/private-link/{ticker}")
+def api_get_private_link(
+    ticker: str,
+    x_private_token: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
+    """Strictly access-gated private research link lookup (never exposed publicly)."""
+    expected = os.environ.get("ALPHALENS_PRIVATE_TOKEN", "").strip()
+    if not expected or (x_private_token or "").strip() != expected:
+        raise HTTPException(status_code=403, detail="私人研究連結受權限保護，未授權請求無法讀取")
+    link = get_private_research_link(_normalize_symbol(ticker))
+    if not link:
+        raise HTTPException(status_code=404, detail="無私人研究連結")
+    return link
 
 
 @app.get("/api/compare")
@@ -491,16 +574,37 @@ def get_industry_rankings(revision_window: str = Query("30d")) -> Dict[str, Any]
 
         def to_row(x: StockAnalysis, rank: Optional[int]) -> Dict[str, Any]:
             prev = prev_snaps.get(x.ticker)
-            prev_rank = prev.get("sector_rank") if prev else None
+            prev_rank = prev.get("sector_rank") if (prev and prev.get("eligible")) else None
             rank_change = (prev_rank - rank) if (prev_rank is not None and rank is not None) else None
+            if rank is not None:
+                if not prev_snaps:
+                    rank_status = "基準"
+                elif prev_rank is None:
+                    rank_status = "NEW"
+                elif rank_change and rank_change > 0:
+                    rank_status = "上升"
+                elif rank_change and rank_change < 0:
+                    rank_status = "下降"
+                else:
+                    rank_status = "持平"
+            else:
+                # Only emit OUT when comparing against a valid completed prior cycle and current data isn't a sync failure
+                if prev_rank is not None and x.data_quality.overall_status != "failed" and x.lawrence.failed_count > 0:
+                    rank_status = "OUT"
+                else:
+                    rank_status = "—"
             dims = {d.key: (None if d.unrated else d.earned_points) for d in x.lawrence.dimensions}
             return {
                 "rank": rank,
                 "prev_rank": prev_rank,
                 "rank_change": rank_change,
+                "rank_status": rank_status,
                 "ticker": x.ticker,
                 "name": x.name,
                 "zh_name": x.zh_name,
+                "source_sector": x.source_sector,
+                "source_rank": x.source_rank,
+                "sector_conflict": x.sector_conflict,
                 "market_cap": x.market_cap,
                 "market_cap_method": x.market_cap_detail.method if x.market_cap_detail else "insufficient",
                 "market_cap_label": x.market_cap_detail.label if x.market_cap_detail else "資料不足",

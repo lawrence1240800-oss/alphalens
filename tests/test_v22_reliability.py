@@ -107,6 +107,24 @@ class TestV22Reliability(unittest.TestCase):
                 self.assertEqual(res["imported_count"], 0)
                 self.assertEqual(res["skipped_count"], 1)
 
+                # Verify StockMetrics accepts structured diagnostics_log dict emitted by LKG fallback
+                sm = StockMetrics(
+                    ticker="NVDA",
+                    name="NVIDIA",
+                    sector="Information Technology",
+                    gics_sector="Information Technology",
+                    industry="Semiconductors",
+                    price=127.53,
+                    diagnostics_log=[{
+                        "stage": "consensus_lkg",
+                        "status": "ok",
+                        "data_date": got_fresh["data_date"],
+                        "age_days": got_fresh["age_days"],
+                        "stale": got_fresh["stale"],
+                    }],
+                )
+                self.assertEqual(sm.diagnostics_log[0]["stage"], "consensus_lkg")
+
     # =========================================================
     # P2: AI RESEARCH GOVERNANCE (SUGGESTED != FORMAL RANKING UNTIL CONFIRMED)
     # =========================================================

@@ -423,9 +423,14 @@ class StockMetrics(BaseModel):
     sector: str = "Information Technology"
     gics_sector: str = "Information Technology"
     industry: str = "Unknown"
-    price: float
+    price: Optional[float] = None
     change_pct: Optional[float] = None
     market_cap: Optional[float] = None
+    source_sector: Optional[str] = None
+    source_rank: Optional[int] = None
+    source_review_date: Optional[str] = None
+    source_updated_date: Optional[str] = None
+    sector_conflict: bool = False
     trading_currency: str = "USD"
     financial_currency: str = "USD"
     fx_rate_to_usd: float = 1.0

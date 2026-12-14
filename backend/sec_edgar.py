@@ -47,6 +47,7 @@ CAPEX_CONCEPTS = [
     "PaymentsToAcquirePropertyPlantAndEquipmentAndIntangibleAssets",
     "AdditionsToPropertyPlantAndEquipment",
     "PropertyPlantAndEquipmentAdditions",
+    "PaymentsForSoftware",
 ]
 
 OCF_CONCEPTS = [
@@ -452,6 +453,8 @@ def fetch_sec_edgar_bundle(
         [
             "RevenueFromContractWithCustomerExcludingAssessedTax",
             "Revenues",
+            "RegulatedAndUnregulatedOperatingRevenue",
+            "RegulatedOperatingRevenue",
             "SalesRevenueNet",
             "RevenueFromContractWithCustomerIncludingAssessedTax",
             "RevenuesNetOfInterestExpense",

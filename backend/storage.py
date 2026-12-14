@@ -1,21 +1,24 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from . import db_adapter
 from .models import StockMetrics
 
-DB_PATH = Path(__file__).resolve().parent.parent / "data" / "alphalens.db"
+DB_PATH = Path(os.environ.get("ALPHALENS_DB_PATH") or (Path(__file__).resolve().parent.parent / "data" / "alphalens.db"))
 
 
-def _connect() -> sqlite3.Connection:
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(DB_PATH))
-    conn.row_factory = sqlite3.Row
-    return conn
+def _connect() -> Any:
+    return db_adapter.open_connection(DB_PATH)
+
+
+def get_storage_info() -> Dict[str, Any]:
+    return db_adapter.get_storage_diagnostics(DB_PATH)
 
 
 def init_db() -> None:
@@ -130,10 +133,88 @@ def init_db() -> None:
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS app_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS universe_registry (
+                ticker TEXT PRIMARY KEY,
+                exchange TEXT DEFAULT '',
+                security_id TEXT DEFAULT '',
+                import_source TEXT NOT NULL DEFAULT 'manual',
+                source_sector TEXT DEFAULT '',
+                source_rank INTEGER,
+                source_review_date TEXT DEFAULT '',
+                source_updated_date TEXT DEFAULT '',
+                verified_gics_sector TEXT DEFAULT '',
+                sector_conflict INTEGER NOT NULL DEFAULT 0,
+                active INTEGER NOT NULL DEFAULT 1,
+                added_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS private_research_links (
+                ticker TEXT PRIMARY KEY,
+                owner_scope TEXT NOT NULL DEFAULT 'default',
+                private_url TEXT NOT NULL,
+                label TEXT DEFAULT 'Private Research Page',
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS import_jobs (
+                job_id TEXT PRIMARY KEY,
+                status TEXT NOT NULL,
+                total_count INTEGER NOT NULL DEFAULT 0,
+                completed_count INTEGER NOT NULL DEFAULT 0,
+                succeeded_count INTEGER NOT NULL DEFAULT 0,
+                partial_count INTEGER NOT NULL DEFAULT 0,
+                failed_count INTEGER NOT NULL DEFAULT 0,
+                items_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS consensus_lkg (
+                ticker TEXT PRIMARY KEY,
+                payload TEXT NOT NULL,
+                source TEXT NOT NULL,
+                data_date TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS ai_suggestions (
+                ticker TEXT PRIMARY KEY,
+                payload TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'suggested',
+                generated_at TEXT NOT NULL,
+                confirmed_at TEXT
+            )
+            """
+        )
 
-        # Preserve existing watchlist; only seed defaults if completely empty
-        count = conn.execute("SELECT COUNT(*) FROM watchlist").fetchone()[0]
-        if count == 0:
+        # Preserve existing watchlist; only seed defaults in demo mode or when explicitly empty on first init
+        row_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM watchlist").fetchone()
+        count = row_cnt["cnt"] if row_cnt else 0
+        if count == 0 and db_adapter.get_app_mode() == "demo":
             now = datetime.now(timezone.utc).isoformat()
             defaults = [
                 ("AAPL", 215.0, "生態系護城河與強勁自由現金流"),
@@ -593,3 +674,278 @@ def update_ai_suggestion_status(ticker: str, status: str) -> Optional[Dict[str, 
     if now:
         existing["confirmed_at"] = now
     return save_ai_suggestion(t, existing)
+
+
+# =========================================================
+# P0: PERSISTENT APP META, UNIVERSE REGISTRY, PRIVATE LINKS & BACKUP
+# =========================================================
+def get_meta(key: str, default: Optional[str] = None) -> Optional[str]:
+    try:
+        with _connect() as conn:
+            row = conn.execute("SELECT value FROM app_meta WHERE key = ?", (key,)).fetchone()
+            return str(row["value"]) if row else default
+    except Exception:
+        return default
+
+
+def set_meta(key: str, value: str) -> None:
+    now = datetime.now(timezone.utc).isoformat()
+    with _connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO app_meta (key, value, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET
+                value = excluded.value,
+                updated_at = excluded.updated_at
+            """,
+            (key, str(value), now),
+        )
+        conn.commit()
+
+
+def increment_data_version() -> int:
+    cur_raw = get_meta("data_version", "1")
+    try:
+        nxt = int(cur_raw or "1") + 1
+    except ValueError:
+        nxt = 2
+    set_meta("data_version", str(nxt))
+    return nxt
+
+
+def upsert_universe_entry(
+    ticker: str,
+    *,
+    exchange: str = "",
+    security_id: str = "",
+    import_source: str = "manual",
+    source_sector: str = "",
+    source_rank: Optional[int] = None,
+    source_review_date: str = "",
+    source_updated_date: str = "",
+    verified_gics_sector: str = "",
+    sector_conflict: bool = False,
+) -> Dict[str, Any]:
+    """Idempotent upsert into universe_registry. Never creates duplicates or wipes manual notes."""
+    t = ticker.upper().strip()
+    now = datetime.now(timezone.utc).isoformat()
+    with _connect() as conn:
+        existing = conn.execute("SELECT * FROM universe_registry WHERE ticker = ?", (t,)).fetchone()
+        if existing:
+            conn.execute(
+                """
+                UPDATE universe_registry
+                SET exchange = COALESCE(NULLIF(?, ''), exchange),
+                    security_id = COALESCE(NULLIF(?, ''), security_id),
+                    import_source = CASE WHEN import_source = 'manual' AND ? != 'manual' THEN ? ELSE import_source END,
+                    source_sector = COALESCE(NULLIF(?, ''), source_sector),
+                    source_rank = COALESCE(?, source_rank),
+                    source_review_date = COALESCE(NULLIF(?, ''), source_review_date),
+                    source_updated_date = COALESCE(NULLIF(?, ''), source_updated_date),
+                    verified_gics_sector = COALESCE(NULLIF(?, ''), verified_gics_sector),
+                    sector_conflict = ?,
+                    active = 1,
+                    updated_at = ?
+                WHERE ticker = ?
+                """,
+                (
+                    exchange,
+                    security_id,
+                    import_source,
+                    import_source,
+                    source_sector,
+                    source_rank,
+                    source_review_date,
+                    source_updated_date,
+                    verified_gics_sector,
+                    1 if sector_conflict else 0,
+                    now,
+                    t,
+                ),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO universe_registry (
+                    ticker, exchange, security_id, import_source, source_sector, source_rank,
+                    source_review_date, source_updated_date, verified_gics_sector,
+                    sector_conflict, active, added_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                """,
+                (
+                    t,
+                    exchange,
+                    security_id,
+                    import_source,
+                    source_sector,
+                    source_rank,
+                    source_review_date,
+                    source_updated_date,
+                    verified_gics_sector,
+                    1 if sector_conflict else 0,
+                    now,
+                    now,
+                ),
+            )
+        conn.commit()
+        row = conn.execute("SELECT * FROM universe_registry WHERE ticker = ?", (t,)).fetchone()
+        return dict(row)
+
+
+def load_universe_registry() -> Dict[str, Dict[str, Any]]:
+    try:
+        with _connect() as conn:
+            rows = conn.execute("SELECT * FROM universe_registry WHERE active = 1 ORDER BY ticker ASC").fetchall()
+            return {r["ticker"]: dict(r) for r in rows}
+    except Exception:
+        return {}
+
+
+def upsert_private_research_link(ticker: str, private_url: str, owner_scope: str = "default", label: str = "Private Research Page") -> None:
+    """Store private Notion / research URL strictly in access-gated table (NEVER exposed publicly)."""
+    t = ticker.upper().strip()
+    now = datetime.now(timezone.utc).isoformat()
+    with _connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO private_research_links (ticker, owner_scope, private_url, label, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(ticker) DO UPDATE SET
+                owner_scope = excluded.owner_scope,
+                private_url = excluded.private_url,
+                label = excluded.label,
+                updated_at = excluded.updated_at
+            """,
+            (t, owner_scope, private_url.strip(), label, now),
+        )
+        conn.commit()
+
+
+def get_private_research_link(ticker: str, owner_scope: str = "default") -> Optional[Dict[str, Any]]:
+    t = ticker.upper().strip()
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT ticker, owner_scope, private_url, label, updated_at FROM private_research_links WHERE ticker = ? AND owner_scope = ?",
+            (t, owner_scope),
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def save_import_job(job: Dict[str, Any]) -> Dict[str, Any]:
+    now = datetime.now(timezone.utc).isoformat()
+    with _connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO import_jobs (
+                job_id, status, total_count, completed_count, succeeded_count,
+                partial_count, failed_count, items_json, created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(job_id) DO UPDATE SET
+                status = excluded.status,
+                total_count = excluded.total_count,
+                completed_count = excluded.completed_count,
+                succeeded_count = excluded.succeeded_count,
+                partial_count = excluded.partial_count,
+                failed_count = excluded.failed_count,
+                items_json = excluded.items_json,
+                updated_at = excluded.updated_at
+            """,
+            (
+                job["job_id"],
+                job["status"],
+                int(job.get("total_count", 0)),
+                int(job.get("completed_count", 0)),
+                int(job.get("succeeded_count", 0)),
+                int(job.get("partial_count", 0)),
+                int(job.get("failed_count", 0)),
+                json.dumps(job.get("items", []), ensure_ascii=False),
+                job.get("created_at", now),
+                now,
+            ),
+        )
+        conn.commit()
+    return job
+
+
+def get_import_job(job_id: str) -> Optional[Dict[str, Any]]:
+    with _connect() as conn:
+        row = conn.execute("SELECT * FROM import_jobs WHERE job_id = ?", (job_id,)).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d["items"] = json.loads(d.pop("items_json", "[]"))
+        return d
+
+
+def list_import_jobs(limit: int = 10) -> List[Dict[str, Any]]:
+    with _connect() as conn:
+        rows = conn.execute("SELECT * FROM import_jobs ORDER BY updated_at DESC LIMIT ?", (limit,)).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["items"] = json.loads(d.pop("items_json", "[]"))
+            out.append(d)
+        return out
+
+
+def export_full_db_backup(include_private: bool = False) -> Dict[str, Any]:
+    """Export all persistent tables as a portable, restorable logical JSON backup."""
+    tables = [
+        "app_meta",
+        "universe_registry",
+        "stock_cache",
+        "watchlist",
+        "research_notes",
+        "ai_suggestions",
+        "analyst_snapshots",
+        "consensus_lkg",
+        "biweekly_cycles",
+        "biweekly_snapshots",
+        "saved_filters",
+        "update_logs",
+    ]
+    if include_private:
+        tables.append("private_research_links")
+    dump: Dict[str, Any] = {
+        "schema_version": "2.3.0",
+        "exported_at": datetime.now(timezone.utc).isoformat(),
+        "storage": get_storage_info(),
+        "tables": {},
+    }
+    with _connect() as conn:
+        for tbl in tables:
+            try:
+                rows = conn.execute(f"SELECT * FROM {tbl}").fetchall()
+                dump["tables"][tbl] = [dict(r) for r in rows]
+            except Exception:
+                dump["tables"][tbl] = []
+    return dump
+
+
+def restore_full_db_backup(backup: Dict[str, Any]) -> Dict[str, int]:
+    """Restore logical JSON backup cleanly into current database (SQLite or PostgreSQL)."""
+    init_db()
+    tbls = backup.get("tables") or {}
+    counts: Dict[str, int] = {}
+    with _connect() as conn:
+        for tbl, rows in tbls.items():
+            if not isinstance(rows, list) or not rows:
+                counts[tbl] = 0
+                continue
+            cols = [c for c in rows[0].keys() if c != "id"]
+            placeholders = ", ".join(["?"] * len(cols))
+            col_list = ", ".join(cols)
+            sql = f"INSERT OR IGNORE INTO {tbl} ({col_list}) VALUES ({placeholders})"
+            inserted = 0
+            for r in rows:
+                try:
+                    conn.execute(sql, [r.get(c) for c in cols])
+                    inserted += 1
+                except Exception:
+                    continue
+            counts[tbl] = inserted
+        conn.commit()
+    return counts

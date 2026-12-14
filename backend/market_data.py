@@ -10,7 +10,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import yfinance as yf
 
-from . import consensus_store
+from . import consensus_store, db_adapter
 from .gics import normalize_gics_sector
 from .market_cap import MULTI_CLASS_ISSUERS, resolve_market_cap
 from .models import (
@@ -31,12 +31,17 @@ from .models import (
 from .sec_edgar import fallback_quality_diagnostics, fetch_sec_edgar_bundle
 from .seed_data import SEED_STOCKS, ZH_NAME_MAP
 from .storage import (
+    get_meta,
+    increment_data_version,
     list_analyst_snapshots,
     load_all_cached_stocks,
     load_cached_stock,
+    load_universe_registry,
     record_update_log,
     save_analyst_snapshot,
     save_stock_cache,
+    set_meta,
+    upsert_universe_entry,
 )
 
 CACHE_TTL_SECONDS = 60 * 60 * 6  # 6 hours
@@ -56,12 +61,24 @@ _SYNC_STATE: Dict[str, Any] = {
 
 def get_sync_state() -> Dict[str, Any]:
     with _SYNC_LOCK:
-        return dict(_SYNC_STATE)
+        st = dict(_SYNC_STATE)
+    # Hydrate persistent version & last completed timestamp from database so restarts never reset to v1
+    db_ver = get_meta("data_version")
+    if db_ver and db_ver.isdigit():
+        st["data_version"] = max(int(st.get("data_version", 1)), int(db_ver))
+    db_last = get_meta("last_sync_completed_at")
+    if db_last and not st.get("last_completed_at"):
+        st["last_completed_at"] = db_last
+    return st
 
 
 def _bump_data_version() -> None:
+    try:
+        nxt = increment_data_version()
+    except Exception:
+        nxt = int(_SYNC_STATE.get("data_version", 1)) + 1
     with _SYNC_LOCK:
-        _SYNC_STATE["data_version"] = int(_SYNC_STATE.get("data_version", 1)) + 1
+        _SYNC_STATE["data_version"] = nxt
 
 
 IR_URL_MAP: Dict[str, str] = {
@@ -1099,6 +1116,25 @@ def fetch_stock_from_yahoo(ticker: str) -> StockMetrics:
             stock.quality.sec_cik = sec_bundle["cik"]
 
     stock.data_quality = _build_data_quality(stock, sec_url, yahoo_url, discrepancies, consensus_fail_type=consensus_fail_type)
+    # Sync verified GICS sector & detect conflict against imported historical sector (if any)
+    reg_map = load_universe_registry()
+    reg_entry = reg_map.get(symbol)
+    conflict = False
+    if reg_entry and reg_entry.get("source_sector"):
+        src_gics = normalize_gics_sector(reg_entry["source_sector"])
+        conflict = src_gics != stock.gics_sector
+        stock.source_sector = reg_entry.get("source_sector")
+        stock.source_rank = reg_entry.get("source_rank")
+        stock.source_review_date = reg_entry.get("source_review_date")
+        stock.source_updated_date = reg_entry.get("source_updated_date")
+        stock.sector_conflict = conflict
+    upsert_universe_entry(
+        symbol,
+        exchange=str(info.get("exchange") or ""),
+        security_id=sec_bundle.get("cik", "") if sec_bundle else "",
+        verified_gics_sector=stock.gics_sector,
+        sector_conflict=conflict,
+    )
     save_stock_cache(stock, is_live=True)
     _bump_data_version()
     record_update_log(symbol, ok=True, error=("；".join(d["detail"] for d in diag_log if d.get("detail"))[:220] if diag_log else None))
@@ -1171,16 +1207,77 @@ def get_stock(ticker: str, refresh: bool = False) -> StockMetrics:
     return _mark_seed_template(SEED_STOCKS[symbol])
 
 
+def _make_pending_placeholder(sym: str, reg: Dict[str, Any]) -> StockMetrics:
+    """Honest placeholder for an imported ticker whose live financial fetch failed or is pending."""
+    gics = normalize_gics_sector(reg.get("verified_gics_sector") or reg.get("source_sector") or "Information Technology")
+    return StockMetrics(
+        ticker=sym,
+        name=sym,
+        zh_name=ZH_NAME_MAP.get(sym),
+        sector=gics,
+        gics_sector=gics,
+        industry="待抓取",
+        price=None,
+        market_cap=None,
+        source_sector=reg.get("source_sector") or None,
+        source_rank=reg.get("source_rank"),
+        source_review_date=reg.get("source_review_date") or None,
+        source_updated_date=reg.get("source_updated_date") or None,
+        sector_conflict=bool(reg.get("sector_conflict")),
+        is_seed_template=False,
+        data_source="已匯入待抓取（尚未取得財報）",
+        market_cap_detail=MarketCapDetail(
+            value=None,
+            method="insufficient",
+            label="待抓取",
+            source="資料不足",
+            status="insufficient",
+            failure_reason="此標的已儲存於研究池，尚未完成首次財報與報價抓取",
+        ),
+        data_quality=DataQualitySummary(
+            completeness_pct=0.0,
+            overall_status="insufficient",
+            missing_fields=["股價", "總市值", "SEC 財報", "分析員共識"],
+        ),
+    )
+
+
 def get_universe() -> List[StockMetrics]:
-    merged: Dict[str, StockMetrics] = {}
-    for sym, s in SEED_STOCKS.items():
-        merged[sym] = _mark_seed_template(s)
+    """
+    Production-safe universe loader:
+    1. If real stocks exist in universe_registry or stock_cache, return ONLY those real stocks
+       (NEVER re-injecting FY2024 seed templates or overwriting saved records).
+    2. If BOTH universe_registry and stock_cache are completely empty:
+       - In ALPHALENS_MODE=demo: return marked seed preview templates (never written to DB, never rankable).
+       - In ALPHALENS_MODE=production: return [] so UI clearly shows empty-DB state instead of fake templates.
+    """
     cached = load_all_cached_stocks()
-    for sym, stock in cached.items():
-        stock.gics_sector = normalize_gics_sector(stock.gics_sector or stock.sector)
-        stock.sector = stock.gics_sector
-        merged[sym] = stock
-    return list(merged.values())
+    registered = load_universe_registry()
+
+    if cached or registered:
+        merged: Dict[str, StockMetrics] = {}
+        all_syms = sorted(set(cached.keys()) | set(registered.keys()))
+        for sym in all_syms:
+            reg = registered.get(sym)
+            if sym in cached:
+                st = cached[sym]
+                st.gics_sector = normalize_gics_sector(st.gics_sector or st.sector)
+                st.sector = st.gics_sector
+                if reg:
+                    st.source_sector = reg.get("source_sector") or st.source_sector
+                    st.source_rank = reg.get("source_rank") if reg.get("source_rank") is not None else st.source_rank
+                    st.source_review_date = reg.get("source_review_date") or st.source_review_date
+                    st.source_updated_date = reg.get("source_updated_date") or st.source_updated_date
+                    st.sector_conflict = bool(reg.get("sector_conflict"))
+                merged[sym] = st
+            elif reg:
+                merged[sym] = _make_pending_placeholder(sym, reg)
+        return list(merged.values())
+
+    if db_adapter.get_app_mode() == "demo":
+        return [_mark_seed_template(s) for s in SEED_STOCKS.values()]
+
+    return []
 
 
 def refresh_universe(
@@ -1237,9 +1334,15 @@ def refresh_universe(
                     with _SYNC_LOCK:
                         _SYNC_STATE["completed"] += 1
     finally:
+        done_iso = datetime.now(timezone.utc).isoformat()
+        try:
+            set_meta("last_sync_completed_at", done_iso)
+            nxt_ver = increment_data_version()
+        except Exception:
+            nxt_ver = int(_SYNC_STATE.get("data_version", 1)) + 1
         with _SYNC_LOCK:
             _SYNC_STATE["in_progress"] = False
-            _SYNC_STATE["last_completed_at"] = datetime.now(timezone.utc).isoformat()
-            _SYNC_STATE["data_version"] = int(_SYNC_STATE.get("data_version", 1)) + 1
+            _SYNC_STATE["last_completed_at"] = done_iso
+            _SYNC_STATE["data_version"] = nxt_ver
 
     return sorted(succeeded), failed
