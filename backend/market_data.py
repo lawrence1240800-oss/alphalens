@@ -776,7 +776,13 @@ def fetch_stock_from_yahoo(ticker: str) -> StockMetrics:
         if lkg:
             try:
                 analyst_rev = AnalystRevisionData.model_validate(lkg)
-                diag_log.append(f"consensus_lkg_used: data_date={analyst_rev.data_date}, age_days={analyst_rev.age_days}, stale={analyst_rev.stale}")
+                diag_log.append({
+                    "stage": "consensus_lkg",
+                    "status": "ok",
+                    "data_date": analyst_rev.data_date,
+                    "age_days": analyst_rev.age_days,
+                    "stale": analyst_rev.stale,
+                })
             except Exception:
                 analyst_rev = None
 
