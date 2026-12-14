@@ -3,20 +3,26 @@ from __future__ import annotations
 import csv
 import io
 import json
+import os
 import statistics
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI, HTTPException, Query
+import requests
+import yfinance as yf
+from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
+from . import consensus_store
+from .ai_research import generate_ai_research_suggestion
 from .gics import GICS_SECTORS, GICS_ZH, normalize_gics_sector
 from .lawrence_score import LAWRENCE_CONFIG, LAWRENCE_VERSION, compute_lawrence_score
-from .market_data import _normalize_symbol, get_stock, get_sync_state, get_universe, refresh_universe
+from .market_data import _bump_data_version, _normalize_symbol, get_stock, get_sync_state, get_universe, refresh_universe
 from .models import (
+    AnalystRevisionData,
     DCFRequest,
     DataQualitySummary,
     ResearchNoteUpdate,
@@ -31,6 +37,7 @@ from .scoring import ALPHALENS_SCORE_VERSION, PILLAR_WEIGHTS, compute_fundamenta
 from .sec_edgar import fallback_quality_diagnostics
 from .storage import (
     delete_saved_filter,
+    get_ai_suggestion,
     get_research_note,
     get_update_logs,
     init_db,
@@ -38,10 +45,14 @@ from .storage import (
     list_biweekly_cycles,
     list_saved_filters,
     list_watchlist,
+    load_cached_stock,
     load_cycle_snapshots,
     remove_watchlist,
+    save_ai_suggestion,
     save_biweekly_cycle,
     save_custom_filter,
+    save_stock_cache,
+    update_ai_suggestion_status,
     update_watchlist_item,
     upsert_research_note,
     upsert_watchlist,
@@ -51,8 +62,8 @@ from .valuation import compute_valuation
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
 
 app = FastAPI(
-    title="AlphaLens 美股基本面分析與選股平台 API v2",
-    version="2.0.0",
+    title="AlphaLens 美股基本面分析與選股平台 API v2.2",
+    version="2.2.0",
 )
 
 app.add_middleware(
@@ -234,7 +245,7 @@ def health() -> Dict[str, Any]:
     mcap_c = sum(1 for s in u if s.market_cap is not None and not s.is_seed_template)
     return {
         "status": "ok",
-        "version": "2.1.0",
+        "version": "2.2.0",
         "universe_size": len(u),
         "sec_verified_count": sec_c,
         "mcap_verified_count": mcap_c,
@@ -373,6 +384,7 @@ def get_stock_detail(
     out = analysis.model_dump()
     out["sector_medians"] = medians.get(sec) or {}
     out["research_note"] = note
+    out["ai_suggestion"] = get_ai_suggestion(stock.ticker)
     out["sync_state"] = get_sync_state()
     return out
 
@@ -770,6 +782,220 @@ def api_update_research(ticker: str, payload: ResearchNoteUpdate) -> Dict[str, A
         moat_score=payload.moat_score,
         moat_note=payload.moat_note,
     )
+
+
+# =========================================================
+# P1: YAHOO DIAGNOSTICS & LKG CONSENSUS CLOUD SYNC
+# =========================================================
+@app.get("/api/diagnostics/yahoo")
+def api_yahoo_diagnostics(ticker: str = Query("NVDA")) -> Dict[str, Any]:
+    """Read-only sanitized probe capturing exact HTTP status & errors from this server's IP."""
+    sym = _normalize_symbol(ticker)
+    ua = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"}
+    probes: Dict[str, Any] = {}
+
+    # 1. Direct Yahoo v10 quoteSummary without crumb
+    try:
+        r = requests.get(
+            f"https://query2.finance.yahoo.com/v10/finance/quoteSummary/{sym}?modules=earningsTrend,financialData",
+            headers=ua,
+            timeout=12,
+        )
+        probes["v10_quoteSummary_no_crumb"] = {
+            "http_status": r.status_code,
+            "body_snippet": r.text[:220],
+        }
+    except Exception as exc:
+        probes["v10_quoteSummary_no_crumb"] = {"error": str(exc)[:220]}
+
+    # 2. fc.yahoo.com cookie + v1/test/getcrumb + v10 with crumb
+    try:
+        sess = requests.Session()
+        sess.headers.update(ua)
+        r_fc = sess.get("https://fc.yahoo.com", timeout=10, allow_redirects=True)
+        r_cr = sess.get("https://query1.finance.yahoo.com/v1/test/getcrumb", timeout=10)
+        crumb = r_cr.text.strip() if r_cr.status_code == 200 else None
+        probe_c: Dict[str, Any] = {
+            "fc_status": r_fc.status_code,
+            "crumb_status": r_cr.status_code,
+            "crumb_obtained": bool(crumb and len(crumb) < 40 and "{" not in crumb),
+            "crumb_snippet": r_cr.text[:120] if r_cr.status_code != 200 else "[redacted]",
+        }
+        if probe_c["crumb_obtained"]:
+            r_qs = sess.get(
+                f"https://query2.finance.yahoo.com/v10/finance/quoteSummary/{sym}?modules=earningsTrend,financialData&crumb={crumb}",
+                timeout=12,
+            )
+            probe_c["v10_with_crumb_status"] = r_qs.status_code
+            probe_c["v10_with_crumb_snippet"] = r_qs.text[:220]
+        probes["crumb_flow"] = probe_c
+    except Exception as exc:
+        probes["crumb_flow"] = {"error": str(exc)[:220]}
+
+    # 3. yfinance Ticker fast_info + earnings_estimate + eps_trend
+    t = yf.Ticker(sym)
+    try:
+        fi = t.fast_info
+        probes["yfinance_fast_info"] = {
+            "ok": True,
+            "last_price": fi.get("lastPrice"),
+            "market_cap": fi.get("marketCap"),
+        }
+    except Exception as exc:
+        probes["yfinance_fast_info"] = {"ok": False, "error": str(exc)[:220]}
+
+    for attr in ("earnings_estimate", "eps_trend", "eps_revisions"):
+        try:
+            df = getattr(t, attr)
+            probes[f"yfinance_{attr}"] = {
+                "ok": df is not None and not getattr(df, "empty", True),
+                "rows": int(len(df)) if df is not None else 0,
+            }
+        except Exception as exc:
+            probes[f"yfinance_{attr}"] = {"ok": False, "error": str(exc)[:220]}
+
+    return {
+        "ticker": sym,
+        "tested_at": datetime.now(timezone.utc).isoformat(),
+        "probes": probes,
+    }
+
+
+@app.get("/api/consensus/snapshots")
+def api_list_consensus_snapshots() -> Dict[str, Any]:
+    snaps = consensus_store.list_all_lkg_consensus()
+    summary = []
+    for sym, rec in sorted(snaps.items()):
+        lkg = consensus_store.get_lkg_consensus(sym) or rec
+        summary.append(
+            {
+                "ticker": sym,
+                "current_estimate": lkg.get("current_estimate"),
+                "forward_revenue_growth": lkg.get("forward_revenue_growth"),
+                "forward_eps_growth": lkg.get("forward_eps_growth"),
+                "rev_30d_pct": lkg.get("rev_30d_pct"),
+                "rev_60d_pct": lkg.get("rev_60d_pct"),
+                "rev_90d_pct": lkg.get("rev_90d_pct"),
+                "num_analysts": lkg.get("num_analysts"),
+                "up_30d": lkg.get("up_30d"),
+                "down_30d": lkg.get("down_30d"),
+                "source": lkg.get("source"),
+                "data_date": lkg.get("data_date"),
+                "updated_at": lkg.get("retrieved_at"),
+                "age_days": lkg.get("age_days"),
+                "stale": bool(lkg.get("stale")),
+            }
+        )
+    return {"count": len(summary), "items": summary}
+
+
+@app.post("/api/consensus/sync")
+def api_sync_consensus_snapshots(
+    payload: Dict[str, Any],
+    x_sync_token: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
+    expected_token = os.environ.get("ALPHALENS_SYNC_TOKEN", "").strip()
+    if expected_token and (x_sync_token or "").strip() != expected_token:
+        raise HTTPException(status_code=401, detail="Invalid X-Sync-Token")
+
+    items = payload.get("items") or []
+    if not isinstance(items, list) or not items:
+        raise HTTPException(status_code=400, detail="items must be a non-empty list of consensus snapshots")
+
+    res = consensus_store.bulk_import_lkg_snapshots(items)
+
+    # Immediately hydrate cached live stocks so Screener, Detail, and Industry Top 10 reflect synced consensus
+    updated_cache: List[str] = []
+    for sym in res["imported"]:
+        entry = load_cached_stock(sym)
+        if not entry:
+            continue
+        st = entry["stock"]
+        lkg = consensus_store.get_lkg_consensus(sym)
+        if not lkg:
+            continue
+        try:
+            ar = AnalystRevisionData.model_validate(lkg)
+            st.analyst_revisions = ar
+            if st.revenue_growth_detail and ar.forward_revenue_growth is not None:
+                st.revenue_growth_detail.forward_growth = ar.forward_revenue_growth
+            if st.eps_growth_detail and ar.forward_eps_growth is not None:
+                st.eps_growth_detail.forward_growth = ar.forward_eps_growth
+            if lkg.get("forward_pe") is not None:
+                st.forward_pe = round(float(lkg["forward_pe"]), 2)
+            elif st.price and ar.forward_eps and ar.forward_eps > 0:
+                st.forward_pe = round(st.price / ar.forward_eps, 2)
+            if st.peg_detail:
+                if lkg.get("forward_peg") is not None:
+                    st.peg_detail.vendor_peg = round(float(lkg["forward_peg"]), 2)
+                if st.forward_pe and ar.forward_eps_growth and ar.forward_eps_growth > 1.0:
+                    fwd_g = (
+                        (ar.forward_eps_growth + ar.next_fy_eps_growth) / 2.0
+                        if (ar.next_fy_eps_growth and ar.next_fy_eps_growth > 0)
+                        else ar.forward_eps_growth
+                    )
+                    st.peg_detail.forward_peg = round(st.forward_pe / fwd_g, 2)
+                    st.peg_ratio = st.peg_detail.forward_peg
+            save_stock_cache(st, is_live=bool(entry.get("is_live", True)))
+            updated_cache.append(sym)
+        except Exception:
+            continue
+
+    _bump_data_version()
+    res["hydrated_cache_count"] = len(updated_cache)
+    res["sync_state"] = get_sync_state()
+    return res
+
+
+# =========================================================
+# P2: EVIDENCE-BASED AI FUNDAMENTAL RESEARCH ASSISTANT
+# =========================================================
+@app.post("/api/research/{ticker}/ai-assist")
+def api_ai_research_assist(ticker: str) -> Dict[str, Any]:
+    """Generate evidence-backed Catalysts & Moat AI suggestion (saved as 'suggested', NEVER auto-ranked)."""
+    sym = _normalize_symbol(ticker)
+    try:
+        stock = get_stock(sym, refresh=False)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    medians = _compute_sector_medians(get_universe())
+    sec = normalize_gics_sector(stock.gics_sector or stock.sector)
+    analysis = _analyze(stock, sector_medians=medians.get(sec), research_note=get_research_note(sym))
+    suggestion = generate_ai_research_suggestion(analysis)
+    saved = save_ai_suggestion(sym, suggestion.model_dump())
+    return saved
+
+
+@app.post("/api/research/{ticker}/ai-confirm")
+def api_ai_research_confirm(ticker: str, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Explicit user confirmation: commits AI suggestion (or user-adjusted values) into official research_notes."""
+    sym = _normalize_symbol(ticker)
+    sug = get_ai_suggestion(sym)
+    if not sug:
+        raise HTTPException(status_code=404, detail="找不到此標的的 AI 研究建議，請先產生建議")
+    body = payload or {}
+    cat_score = body.get("catalyst_score", sug.get("suggested_catalyst_score"))
+    moat_score = body.get("moat_score", sug.get("suggested_moat_score"))
+    cat_note = body.get("catalyst_note", f"[已確認 AI 建議] {sug.get('catalyst_rationale', '')}")
+    moat_note = body.get("moat_note", f"[已確認 AI 建議] {sug.get('moat_rationale', '')}")
+    note = upsert_research_note(
+        ticker=sym,
+        status=body.get("status", "已完成"),
+        catalyst_score=float(cat_score) if cat_score is not None else None,
+        catalyst_note=str(cat_note),
+        moat_score=float(moat_score) if moat_score is not None else None,
+        moat_note=str(moat_note),
+    )
+    updated_sug = update_ai_suggestion_status(sym, "confirmed")
+    _bump_data_version()
+    return {"research_note": note, "ai_suggestion": updated_sug}
+
+
+@app.post("/api/research/{ticker}/ai-dismiss")
+def api_ai_research_dismiss(ticker: str) -> Dict[str, Any]:
+    sym = _normalize_symbol(ticker)
+    updated = update_ai_suggestion_status(sym, "dismissed")
+    return {"dismissed": True, "ai_suggestion": updated}
 
 
 @app.get("/api/export")

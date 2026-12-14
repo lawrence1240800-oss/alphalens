@@ -60,6 +60,19 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify(payload),
     }),
+  runAiResearch: (ticker) =>
+    request(`/api/research/${encodeURIComponent(ticker)}/ai-assist`, {
+      method: "POST",
+    }),
+  confirmAiResearch: (ticker, payload = {}) =>
+    request(`/api/research/${encodeURIComponent(ticker)}/ai-confirm`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  dismissAiResearch: (ticker) =>
+    request(`/api/research/${encodeURIComponent(ticker)}/ai-dismiss`, {
+      method: "POST",
+    }),
   getSavedFilters: () => request("/api/saved-filters"),
   saveFilter: (name, filters) =>
     request("/api/saved-filters", {

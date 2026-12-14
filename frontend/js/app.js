@@ -1,4 +1,4 @@
-import { api } from "./api.js?v=20261213v3";
+import { api } from "./api.js?v=20261213v4";
 import {
   attachTooltipListeners,
   getCompareColor,
@@ -6,7 +6,7 @@ import {
   renderRadarChart,
   renderScoreRing,
   renderValuationBandChart,
-} from "./charts.js?v=20261213v3";
+} from "./charts.js?v=20261213v4";
 import {
   DQ_STATUS_META,
   PILLAR_META,
@@ -20,7 +20,7 @@ import {
   scoreColor,
   sectorLabel,
   valStatusClass,
-} from "./formatters.js?v=20261213v3";
+} from "./formatters.js?v=20261213v4";
 
 const state = {
   view: "screener", // screener | detail | industry | compare | quality | biweekly | watchlist
@@ -1084,9 +1084,12 @@ function renderDetailView() {
             .join("")}
         </div>
 
-        <!-- Inline Researcher Catalyst & Moat Evaluation (Never Fabricated!) -->
+        <!-- Inline Researcher Catalyst & Moat Evaluation + AI Fundamental Research Assistant (P2) -->
         <div style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border)">
-          <div style="font-size:12px;font-weight:700;margin-bottom:6px;color:var(--accent)">研究員人工評估（催化劑 0–10 分 / 競爭優勢 0–10 分）</div>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px">
+            <div style="font-size:12px;font-weight:700;color:var(--accent)">研究員人工評估（催化劑 0–10 分 / 競爭優勢 0–10 分）</div>
+            <button class="btn btn-outline btn-sm" id="run-ai-research-btn">✨ AI 基本面研究建議</button>
+          </div>
           <div class="research-editor">
             <select id="det-res-status">
               ${["未評估", "評估中", "已完成", "需覆核"].map((st) => `<option value="${st}" ${rn.status === st ? "selected" : ""}>${st}</option>`).join("")}
@@ -1097,6 +1100,7 @@ function renderDetailView() {
             <input type="text" id="det-moat-note" placeholder="護城河理據..." value="${escapeHtml(rn.moat_note || "")}" />
             <button class="btn btn-primary btn-sm" id="save-det-research-btn">儲存</button>
           </div>
+          ${renderAiSuggestionBoxHTML(s.ai_suggestion)}
         </div>
       </div>
     </div>
@@ -1301,6 +1305,46 @@ function renderDetailView() {
       });
       toast(`已儲存 ${s.ticker} 的研究評估並重算 Lawrence 分數`, "success");
       await openStockDetail(s.ticker, false);
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  });
+
+  // P2: AI Fundamental Research Assistant (Suggestion -> Explicit Confirmation)
+  document.getElementById("run-ai-research-btn")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    btn.textContent = "檢索 10-K/10-Q/8-K 與新聞中...";
+    try {
+      const sug = await api.runAiResearch(s.ticker);
+      state.detailStock.ai_suggestion = sug;
+      toast(`已產生 ${s.ticker} AI 研究建議（未確認，不影響正式排名）`, "info");
+      renderDetailView();
+    } catch (err) {
+      toast(`AI 研究失敗：${err.message}`, "error");
+      btn.disabled = false;
+      btn.textContent = "✨ AI 基本面研究建議";
+    }
+  });
+  document.getElementById("confirm-ai-research-btn")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    btn.textContent = "確認納入中...";
+    try {
+      await api.confirmAiResearch(s.ticker, {});
+      toast(`已確認採用 ${s.ticker} AI 研究建議並納入正式 Lawrence 評分`, "success");
+      await openStockDetail(s.ticker, false);
+    } catch (err) {
+      toast(err.message, "error");
+      btn.disabled = false;
+    }
+  });
+  document.getElementById("dismiss-ai-research-btn")?.addEventListener("click", async () => {
+    try {
+      await api.dismissAiResearch(s.ticker);
+      if (state.detailStock?.ai_suggestion) state.detailStock.ai_suggestion.status = "dismissed";
+      toast(`已捨棄 ${s.ticker} 的 AI 建議`, "info");
+      renderDetailView();
     } catch (err) {
       toast(err.message, "error");
     }
@@ -1518,6 +1562,59 @@ function showProvenanceModal(stock, highlightField = null) {
   openInspectorModal(`${stock.ticker} 財務數據來源與公式溯源`, `完整度 ${stock.data_quality?.completeness_pct ?? 0}% · 缺失欄位保留 NULL 顯示「資料不足」`, html);
 }
 
+function renderAiSuggestionBoxHTML(sug) {
+  if (!sug || sug.status === "dismissed") return "";
+  const isConfirmed = sug.status === "confirmed";
+  const renderEv = (items) =>
+    (items || [])
+      .map(
+        (ev) => `
+        <li style="margin-bottom:4px">
+          ${ev.url ? `<a href="${escapeHtml(ev.url)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent);font-weight:600">${escapeHtml(ev.title)} ↗</a>` : `<strong>${escapeHtml(ev.title)}</strong>`}
+          <span style="color:var(--text-muted)">（${escapeHtml(ev.source)}${ev.date ? ` · ${escapeHtml(ev.date)}` : ""}）</span>
+          ${ev.summary ? `<div style="color:var(--text-secondary)">${escapeHtml(ev.summary)}</div>` : ""}
+        </li>
+      `
+      )
+      .join("");
+  return `
+    <div style="margin-top:10px;padding:12px;border-radius:10px;background:var(--bg-elevated);border:1px solid ${isConfirmed ? "var(--green)" : "var(--amber)"};font-size:12px">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+          <strong>AI 基本面研究報告</strong>
+          <span class="val-tag ${isConfirmed ? "val-cheap" : "val-fair"}">${isConfirmed ? "✓ 已確認納入正式排名" : "AI 建議（未確認，不計入正式排名）"}</span>
+        </div>
+        <span style="font-size:10.5px;color:var(--text-muted)">產生時間：${fmtTimestamp(sug.generated_at)}</span>
+      </div>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px">
+        <div style="padding:8px 10px;border-radius:8px;background:var(--bg-card);border:1px solid var(--border)">
+          <div style="font-weight:700;margin-bottom:4px">Business Catalysts 建議：<span class="mono" style="color:var(--accent)">${sug.suggested_catalyst_score} / 10</span></div>
+          <div style="color:var(--text-secondary);margin-bottom:6px">${escapeHtml(sug.catalyst_rationale)}</div>
+          <ul style="padding-left:16px;margin:0 0 6px 0;font-size:11px">${renderEv(sug.catalyst_evidence)}</ul>
+          ${(sug.catalyst_risks || []).length ? `<div style="font-size:11px;color:var(--amber)"><strong>主要風險：</strong>${sug.catalyst_risks.map((r) => escapeHtml(r)).join("；")}</div>` : ""}
+        </div>
+        <div style="padding:8px 10px;border-radius:8px;background:var(--bg-card);border:1px solid var(--border)">
+          <div style="font-weight:700;margin-bottom:4px">Competitive Moat 建議：<span class="mono" style="color:var(--accent)">${sug.suggested_moat_score} / 10</span></div>
+          <div style="color:var(--text-secondary);margin-bottom:6px">${escapeHtml(sug.moat_rationale)}</div>
+          <ul style="padding-left:16px;margin:0 0 6px 0;font-size:11px">${renderEv(sug.moat_evidence)}</ul>
+          ${(sug.moat_risks || []).length ? `<div style="font-size:11px;color:var(--amber)"><strong>主要風險：</strong>${sug.moat_risks.map((r) => escapeHtml(r)).join("；")}</div>` : ""}
+        </div>
+      </div>
+      ${
+        !isConfirmed
+          ? `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-top:8px">
+              <span style="font-size:11px;color:var(--text-muted)">${escapeHtml(sug.disclaimer || "")}</span>
+              <div style="display:flex;gap:6px">
+                <button class="btn btn-outline btn-sm" id="dismiss-ai-research-btn">捨棄建議</button>
+                <button class="btn btn-primary btn-sm" id="confirm-ai-research-btn">✓ 確認採用並納入正式評分</button>
+              </div>
+             </div>`
+          : ""
+      }
+    </div>
+  `;
+}
+
 function renderEarningsRevisionHTML(stock, ar) {
   if (!ar) {
     return `
@@ -1538,12 +1635,17 @@ function renderEarningsRevisionHTML(stock, ar) {
       <div class="card-header">
         <div>
           <div class="card-title">Earnings Revision Dashboard（同財年 ${escapeHtml(ar.fiscal_year_label)}${ar.fiscal_year_end ? ` · FY End ${escapeHtml(ar.fiscal_year_end)}` : ""} EPS 共識修正）</div>
-          <div class="card-subtitle">來源：${escapeHtml(ar.source)} · 口徑：${escapeHtml(ar.eps_basis || "Consensus EPS")} (${escapeHtml(ar.currency || "USD")}) · 覆蓋分析員 ${ar.num_analysts ?? "資料不足"} 位 · 已保存 ${ar.snapshot_count} 筆快照${ar.stale ? ` · ${escapeHtml(ar.stale_note || "保留舊值待覆核")}` : ""}</div>
+          <div class="card-subtitle">來源：${escapeHtml(ar.source)} · 資料日期：<span class="mono">${escapeHtml(ar.data_date || (ar.retrieved_at ? ar.retrieved_at.slice(0, 10) : "—"))}</span> · 更新時間：<span class="mono">${fmtTimestamp(ar.retrieved_at)}</span> · 覆蓋分析員 ${ar.num_analysts ?? "資料不足"} 位 · 已保存 ${ar.snapshot_count} 筆快照</div>
         </div>
         <div class="sub-tabs">
           ${["30d", "60d", "90d"].map((w) => `<button class="sub-tab ${win === w ? "active" : ""}" data-rev-win="${w}">評分採 ${w.replace("d", " 日")}</button>`).join("")}
         </div>
       </div>
+      ${
+        ar.stale || ar.stale_note
+          ? `<div class="warn-banner" style="margin-bottom:10px">${ar.stale ? "<strong>⚠ 過期資料提醒：</strong>" : "<strong>快照來源說明：</strong>"}${escapeHtml(ar.stale_note || "共識資料已過期，請重新同步")}</div>`
+          : ""
+      }
 
       <div class="table-wrap">
         <table class="data-table">

@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import requests
 
 from .gics import is_financial_sector
+from .sec_ixbrl import extract_10k_cashflow_fallback
 from .models import (
     CashFlowMetrics,
     EpsGrowthMetrics,
@@ -33,6 +34,26 @@ SEC_HEADERS = {
 
 _ticker_map_lock = threading.Lock()
 _ticker_map_mem: Optional[Dict[str, str]] = None
+
+
+CAPEX_CONCEPTS = [
+    "PaymentsToAcquirePropertyPlantAndEquipment",
+    "PaymentsToAcquireOtherPropertyPlantAndEquipment",
+    "PaymentsToAcquireProductiveAssets",
+    "PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities",
+    "PaymentsToAcquireMachineryAndEquipment",
+    "PaymentsToAcquireOilAndGasPropertyAndEquipment",
+    "PaymentsForCapitalImprovements",
+    "PaymentsToAcquirePropertyPlantAndEquipmentAndIntangibleAssets",
+    "AdditionsToPropertyPlantAndEquipment",
+    "PropertyPlantAndEquipmentAdditions",
+]
+
+OCF_CONCEPTS = [
+    "NetCashProvidedByUsedInOperatingActivities",
+    "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations",
+    "CashFlowsFromUsedInOperatingActivities",
+]
 
 
 def _load_cik_map() -> Dict[str, str]:
@@ -471,22 +492,13 @@ def fetch_sec_edgar_bundle(
     )
     ocf_s, _, _ = _extract_annual_series(
         facts,
-        [
-            "NetCashProvidedByUsedInOperatingActivities",
-            "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations",
-            "CashFlowsFromUsedInOperatingActivities",
-        ],
+        OCF_CONCEPTS,
         money_units,
         is_duration=True,
     )
     capex_s, _, _ = _extract_annual_series(
         facts,
-        [
-            "PaymentsToAcquirePropertyPlantAndEquipment",
-            "PaymentsToAcquireProductiveAssets",
-            "PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities",
-            "CapitalExpendituresIncurredButNotYetPaid",
-        ],
+        CAPEX_CONCEPTS,
         money_units,
         is_duration=True,
     )
@@ -610,6 +622,32 @@ def fetch_sec_edgar_bundle(
         }
 
     fx = fx_rate_to_usd if (money_unit_used != "USD" and fx_rate_to_usd > 0) else 1.0
+
+    # Tier-2 generic fallback: if latest FY is missing OCF or CapEx in Company Facts (and not a bank/financial issuer),
+    # parse the official 10-K Cash Flow Statement (FilingSummary.xml -> R*.htm) directly.
+    cf_fallback_meta: Optional[Dict[str, Any]] = None
+    latest_yr_chk = recent_years[-1] if recent_years else None
+    if (
+        latest_yr_chk
+        and not is_financial_sector(sector)
+        and (latest_yr_chk not in ocf_s or latest_yr_chk not in capex_s)
+    ):
+        try:
+            cf_fb = extract_10k_cashflow_fallback(cik, target_years=recent_years[-4:])
+            if cf_fb:
+                filled_any = False
+                for yr_k, val_k in (cf_fb.get("ocf") or {}).items():
+                    if yr_k not in ocf_s and val_k is not None:
+                        ocf_s[yr_k] = val_k / fx if fx > 0 else val_k
+                        filled_any = True
+                for yr_k, val_k in (cf_fb.get("capex") or {}).items():
+                    if yr_k not in capex_s and val_k is not None:
+                        capex_s[yr_k] = abs(val_k) / fx if fx > 0 else abs(val_k)
+                        filled_any = True
+                if filled_any:
+                    cf_fallback_meta = cf_fb
+        except Exception:
+            cf_fallback_meta = None
 
     # Pre-compute total debt, cash+ST, invested capital per year in original reporting currency
     debt_by_yr: Dict[str, Optional[float]] = {}
@@ -772,8 +810,8 @@ def fetch_sec_edgar_bundle(
     q_eps = _extract_quarterly_series(facts, ["EarningsPerShareDiluted", "EarningsPerShareBasic"], eps_units)
     q_gp = _extract_quarterly_series(facts, ["GrossProfit"], money_units)
     q_op = _extract_quarterly_series(facts, ["OperatingIncomeLoss"], money_units)
-    q_ocf = _extract_quarterly_series(facts, ["NetCashProvidedByUsedInOperatingActivities"], money_units)
-    q_capex = _extract_quarterly_series(facts, ["PaymentsToAcquirePropertyPlantAndEquipment"], money_units)
+    q_ocf = _extract_quarterly_series(facts, OCF_CONCEPTS, money_units)
+    q_capex = _extract_quarterly_series(facts, CAPEX_CONCEPTS, money_units)
 
     q_dates = sorted(set(q_rev.keys()) | set(q_ni.keys()))[-12:]
     quarterly: List[QuarterlyPeriod] = []
@@ -1053,6 +1091,7 @@ def fetch_sec_edgar_bundle(
         "roic_detail": roic_detail,
         "diagnostics": diagnostics,
         "sec_common_shares": sec_common_shares,
+        "cf_fallback_meta": cf_fallback_meta,
         "money_unit_used": money_unit_used,
         "partial_only": False,
     }

@@ -202,11 +202,39 @@ class AnalystRevisionData(BaseModel):
     next_fy_eps: Optional[float] = None
     next_fy_eps_growth: Optional[float] = None
     source: str = "Yahoo Finance 分析員共識"
+    data_date: Optional[str] = None
     retrieved_at: Optional[str] = None
+    age_days: Optional[int] = None
     stale: bool = False
     stale_note: Optional[str] = None
     snapshot_count: int = 0
     snapshots: List[Dict[str, Any]] = Field(default_factory=list)
+
+
+class AIEvidenceItem(BaseModel):
+    title: str
+    source: str
+    date: Optional[str] = None
+    url: Optional[str] = None
+    summary: str = ""
+
+
+class AIResearchSuggestion(BaseModel):
+    ticker: str
+    status: str = "suggested"  # suggested | confirmed | dismissed
+    engine: str = "Evidence-Grounded SEC/News Synthesizer"
+    generated_at: str
+    confirmed_at: Optional[str] = None
+    suggested_catalyst_score: float
+    catalyst_rationale: str
+    catalyst_evidence: List[AIEvidenceItem] = Field(default_factory=list)
+    catalyst_risks: List[str] = Field(default_factory=list)
+    suggested_moat_score: float
+    moat_rationale: str
+    moat_evidence: List[AIEvidenceItem] = Field(default_factory=list)
+    moat_risks: List[str] = Field(default_factory=list)
+    sources_checked: List[Dict[str, str]] = Field(default_factory=list)
+    disclaimer: str = "AI 建議（僅供研究參考，未經研究員確認前絕不納入正式 Lawrence 評分與產業 Top 10 排名）"
 
 
 class FScoreCriterion(BaseModel):

@@ -523,3 +523,73 @@ def remove_watchlist(ticker: str) -> bool:
         cur = conn.execute("DELETE FROM watchlist WHERE ticker = ?", (t,))
         conn.commit()
         return cur.rowcount > 0
+
+
+# =========================================================
+# AI RESEARCH SUGGESTIONS (P2 — NEVER AUTO-APPLIED)
+# =========================================================
+def _ensure_ai_suggestions_table(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS ai_suggestions (
+            ticker TEXT PRIMARY KEY,
+            payload TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'suggested',
+            generated_at TEXT NOT NULL,
+            confirmed_at TEXT
+        )
+        """
+    )
+
+
+def save_ai_suggestion(ticker: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    t = ticker.upper().strip()
+    now = payload.get("generated_at") or datetime.now(timezone.utc).isoformat()
+    status = payload.get("status") or "suggested"
+    with _connect() as conn:
+        _ensure_ai_suggestions_table(conn)
+        conn.execute(
+            """
+            INSERT INTO ai_suggestions (ticker, payload, status, generated_at, confirmed_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(ticker) DO UPDATE SET
+                payload = excluded.payload,
+                status = excluded.status,
+                generated_at = excluded.generated_at,
+                confirmed_at = excluded.confirmed_at
+            """,
+            (t, json.dumps(payload, ensure_ascii=False), status, now, payload.get("confirmed_at")),
+        )
+        conn.commit()
+    return payload
+
+
+def get_ai_suggestion(ticker: str) -> Optional[Dict[str, Any]]:
+    t = ticker.upper().strip()
+    with _connect() as conn:
+        _ensure_ai_suggestions_table(conn)
+        row = conn.execute(
+            "SELECT payload, status, generated_at, confirmed_at FROM ai_suggestions WHERE ticker = ?",
+            (t,),
+        ).fetchone()
+        if not row:
+            return None
+        try:
+            data = json.loads(row["payload"])
+            data["status"] = row["status"]
+            data["confirmed_at"] = row["confirmed_at"]
+            return data
+        except Exception:
+            return None
+
+
+def update_ai_suggestion_status(ticker: str, status: str) -> Optional[Dict[str, Any]]:
+    t = ticker.upper().strip()
+    now = datetime.now(timezone.utc).isoformat() if status == "confirmed" else None
+    existing = get_ai_suggestion(t)
+    if not existing:
+        return None
+    existing["status"] = status
+    if now:
+        existing["confirmed_at"] = now
+    return save_ai_suggestion(t, existing)

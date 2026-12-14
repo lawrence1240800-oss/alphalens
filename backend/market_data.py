@@ -10,6 +10,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import yfinance as yf
 
+from . import consensus_store
 from .gics import normalize_gics_sector
 from .market_cap import MULTI_CLASS_ISSUERS, resolve_market_cap
 from .models import (
@@ -456,7 +457,9 @@ def _extract_analyst_revisions(
             next_fy_eps=round(next_eps, 3) if next_eps is not None else None,
             next_fy_eps_growth=next_eps_g,
             source="Yahoo Finance 分析員共識",
+            data_date=now_iso[:10],
             retrieved_at=now_iso,
+            age_days=0,
             stale=False,
             snapshot_count=len(snaps),
             snapshots=snaps,
@@ -755,6 +758,27 @@ def fetch_stock_from_yahoo(ticker: str) -> StockMetrics:
     yh_hist = _extract_yahoo_historical(t, fx=fx_rate, is_adr=is_adr)
     yh_quarterly, yh_ttm_fcf, yh_ttm_rev = _extract_yahoo_quarterly(t, fx=fx_rate, is_adr=is_adr)
     analyst_rev, consensus_fail_type = _extract_analyst_revisions(t, symbol, fx=fx_rate, trading_ccy=trading_ccy, diag_log=diag_log)
+
+    if analyst_rev is not None:
+        # Persist fresh verified consensus into Last Known Good (LKG) store
+        try:
+            consensus_store.upsert_lkg_consensus(
+                symbol,
+                analyst_rev,
+                forward_pe=_safe_float(info.get("forwardPE")),
+                forward_peg=_safe_float(info.get("pegRatio") or info.get("trailingPegRatio")),
+            )
+        except Exception:
+            pass
+    else:
+        # Check synced LKG consensus store first (e.g., local-to-cloud synced snapshot on Render)
+        lkg = consensus_store.get_lkg_consensus(symbol)
+        if lkg:
+            try:
+                analyst_rev = AnalystRevisionData.model_validate(lkg)
+                diag_log.append(f"consensus_lkg_used: data_date={analyst_rev.data_date}, age_days={analyst_rev.age_days}, stale={analyst_rev.stale}")
+            except Exception:
+                analyst_rev = None
 
     if analyst_rev is None and prev_live and prev_live.analyst_revisions:
         preserved_ar = prev_live.analyst_revisions.model_copy(deep=True)
