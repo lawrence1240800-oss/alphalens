@@ -1,15 +1,17 @@
 from __future__ import annotations
 
 import math
+import random
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import yfinance as yf
 
 from .gics import normalize_gics_sector
+from .market_cap import MULTI_CLASS_ISSUERS, resolve_market_cap
 from .models import (
     AnalystRevisionData,
     CashFlowMetrics,
@@ -17,6 +19,7 @@ from .models import (
     EpsGrowthMetrics,
     FieldProvenance,
     HistoricalYear,
+    MarketCapDetail,
     PegMetrics,
     QuarterlyPeriod,
     RevenueGrowthMetrics,
@@ -27,7 +30,6 @@ from .models import (
 from .sec_edgar import fallback_quality_diagnostics, fetch_sec_edgar_bundle
 from .seed_data import SEED_STOCKS, ZH_NAME_MAP
 from .storage import (
-    get_update_logs,
     list_analyst_snapshots,
     load_all_cached_stocks,
     load_cached_stock,
@@ -40,6 +42,26 @@ CACHE_TTL_SECONDS = 60 * 60 * 6  # 6 hours
 
 _FX_LOCK = threading.Lock()
 _FX_CACHE: Dict[str, Tuple[float, float]] = {}
+
+_SYNC_LOCK = threading.Lock()
+_SYNC_STATE: Dict[str, Any] = {
+    "in_progress": False,
+    "completed": 0,
+    "total": 0,
+    "last_completed_at": None,
+    "data_version": 1,
+}
+
+
+def get_sync_state() -> Dict[str, Any]:
+    with _SYNC_LOCK:
+        return dict(_SYNC_STATE)
+
+
+def _bump_data_version() -> None:
+    with _SYNC_LOCK:
+        _SYNC_STATE["data_version"] = int(_SYNC_STATE.get("data_version", 1)) + 1
+
 
 IR_URL_MAP: Dict[str, str] = {
     "AAPL": "https://investor.apple.com",
@@ -96,6 +118,36 @@ def _normalize_symbol(ticker: str) -> str:
     return sym
 
 
+def _classify_exception(exc: Exception) -> str:
+    msg = str(exc).lower()
+    if "429" in msg or "too many requests" in msg or "rate limit" in msg:
+        return "rate_limited"
+    if "401" in msg or "403" in msg or "crumb" in msg or "unauthorized" in msg:
+        return "unauthorized"
+    if "timeout" in msg or "timed out" in msg:
+        return "timeout"
+    if "json" in msg or "keyerror" in msg or "parse" in msg:
+        return "format_changed"
+    return "missing_field"
+
+
+def _retry_call(fn: Callable[[], Any], retries: int = 2, base_delay: float = 0.5) -> Tuple[Any, Optional[str], Optional[str]]:
+    """Run provider call with backoff + jitter; returns (result, failure_type, sanitized_error)."""
+    last_exc: Optional[Exception] = None
+    for attempt in range(retries + 1):
+        try:
+            res = fn()
+            return res, None, None
+        except Exception as exc:
+            last_exc = exc
+            ftype = _classify_exception(exc)
+            if attempt < retries and ftype in ("rate_limited", "timeout", "unauthorized"):
+                time.sleep(base_delay * (attempt + 1) + random.uniform(0.05, 0.25))
+                continue
+            return None, ftype, str(exc)[:180]
+    return None, _classify_exception(last_exc) if last_exc else "missing_field", str(last_exc)[:180] if last_exc else None
+
+
 def _get_fx_rate_to_usd(currency: str) -> float:
     ccy = (currency or "USD").upper().strip()
     if ccy == "USD":
@@ -145,18 +197,9 @@ def _df_lookup(df: Any, candidates: List[str], col: Any) -> Optional[float]:
 
 def _extract_yahoo_historical(t: yf.Ticker, fx: float = 1.0, is_adr: bool = False) -> List[HistoricalYear]:
     years_map: Dict[str, HistoricalYear] = {}
-    try:
-        fin = t.financials
-    except Exception:
-        fin = None
-    try:
-        cf = t.cashflow
-    except Exception:
-        cf = None
-    try:
-        bs = t.balance_sheet
-    except Exception:
-        bs = None
+    fin, _, _ = _retry_call(lambda: t.financials, retries=1)
+    cf, _, _ = _retry_call(lambda: t.cashflow, retries=1)
+    bs, _, _ = _retry_call(lambda: t.balance_sheet, retries=1)
 
     cols: List[Any] = []
     if fin is not None and not getattr(fin, "empty", True):
@@ -188,6 +231,8 @@ def _extract_yahoo_historical(t: yf.Ticker, fx: float = 1.0, is_adr: bool = Fals
         eq = _df_lookup(bs, ["Stockholders Equity", "Common Stock Equity", "Total Equity Gross Minority Interest"], col) if (bs is not None and col in bs.columns) else None
         tot_debt = _df_lookup(bs, ["Total Debt"], col) if (bs is not None and col in bs.columns) else None
         cash = _df_lookup(bs, ["Cash Cash Equivalents And Short Term Investments", "Cash And Cash Equivalents"], col) if (bs is not None and col in bs.columns) else None
+        ca = _df_lookup(bs, ["Current Assets"], col) if (bs is not None and col in bs.columns) else None
+        cl = _df_lookup(bs, ["Current Liabilities"], col) if (bs is not None and col in bs.columns) else None
 
         gm = round((gp / rev) * 100.0, 2) if (gp is not None and rev and rev > 0) else None
         om = round((op_inc / rev) * 100.0, 2) if (op_inc is not None and rev and rev > 0) else None
@@ -196,6 +241,16 @@ def _extract_yahoo_historical(t: yf.Ticker, fx: float = 1.0, is_adr: bool = Fals
         roe = round((ni / eq) * 100.0, 2) if (ni is not None and eq and eq > 0) else None
         roa = round((ni / ta) * 100.0, 2) if (ni is not None and ta and ta > 0) else None
         de = round(tot_debt / eq, 4) if (tot_debt is not None and eq and eq > 0) else None
+        cr = round(ca / cl, 2) if (ca is not None and cl and cl > 0) else None
+
+        # Compute standardized ROIC on Yahoo statements when SEC annuals are absent (e.g. XOM redomiciliation)
+        roic_y = None
+        if op_inc is not None and eq is not None:
+            nopat = op_inc * 0.79
+            exc_cash = max(0.0, (cash or 0.0) - (rev or 0.0) * 0.02)
+            ic = eq + (tot_debt or 0.0) - exc_cash
+            if ic > 0:
+                roic_y = round(max(-100.0, min(200.0, (nopat / ic) * 100.0)), 2)
 
         if any(x is not None for x in (rev, ni, eps, fcf)):
             years_map[yr] = HistoricalYear(
@@ -217,10 +272,12 @@ def _extract_yahoo_historical(t: yf.Ticker, fx: float = 1.0, is_adr: bool = Fals
                 shares_diluted=shares,
                 roe=roe,
                 roa=roa,
+                roic=roic_y,
                 gross_margin=gm,
                 operating_margin=om,
                 net_margin=nm,
                 fcf_margin=fcf_m,
+                current_ratio=cr,
                 debt_to_equity=de,
                 dividends_paid=round(abs(div_paid) * fx, 2) if div_paid is not None else None,
                 share_buybacks=round(abs(buybacks) * fx, 2) if buybacks is not None else None,
@@ -230,17 +287,9 @@ def _extract_yahoo_historical(t: yf.Ticker, fx: float = 1.0, is_adr: bool = Fals
 
 
 def _extract_yahoo_quarterly(t: yf.Ticker, fx: float = 1.0, is_adr: bool = False) -> Tuple[List[QuarterlyPeriod], Optional[float], Optional[float]]:
-    """Extract quarterly periods + TTM FCF & TTM Revenue from Yahoo quarterly statements."""
     periods: List[QuarterlyPeriod] = []
-    try:
-        qfin = t.quarterly_financials
-    except Exception:
-        qfin = None
-    try:
-        qcf = t.quarterly_cashflow
-    except Exception:
-        qcf = None
-
+    qfin, _, _ = _retry_call(lambda: t.quarterly_financials, retries=1)
+    qcf, _, _ = _retry_call(lambda: t.quarterly_cashflow, retries=1)
     if qfin is None or getattr(qfin, "empty", True):
         return periods, None, None
 
@@ -282,25 +331,37 @@ def _extract_yahoo_quarterly(t: yf.Ticker, fx: float = 1.0, is_adr: bool = False
     return periods, ttm_fcf, ttm_rev
 
 
-def _extract_analyst_revisions(t: yf.Ticker, ticker: str, fx: float = 1.0) -> Optional[AnalystRevisionData]:
-    """Fetch real analyst consensus, forward revenue/EPS growth, and 7d/30d/60d/90d EPS revisions."""
+def _safe_revision_pct(curr: Optional[float], prev: Optional[float]) -> Tuple[Optional[float], Optional[str]]:
+    if curr is None or prev is None:
+        return None, "資料不足"
+    if prev == 0:
+        return None, "N/M（基期為零）"
+    if prev < 0 and curr > 0:
+        return None, "N/M（預期由虧轉盈）"
+    if prev > 0 and curr < 0:
+        return None, "N/M（預期由盈轉虧）"
+    if prev < 0 and curr < 0:
+        return None, "N/M（基期與當期皆為負）"
+    return round(((curr / prev) - 1.0) * 100.0, 2), None
+
+
+def _extract_analyst_revisions(
+    t: yf.Ticker,
+    ticker: str,
+    fx: float = 1.0,
+    trading_ccy: str = "USD",
+    diag_log: Optional[List[Dict[str, Any]]] = None,
+) -> Tuple[Optional[AnalystRevisionData], Optional[str]]:
+    """Fetch real analyst consensus with retry & diagnostics; NEVER fabricates or substitutes historical EPS."""
     now_iso = datetime.now(timezone.utc).isoformat()
-    try:
-        ee = t.earnings_estimate
-    except Exception:
-        ee = None
-    try:
-        re = t.revenue_estimate
-    except Exception:
-        re = None
-    try:
-        et = t.eps_trend
-    except Exception:
-        et = None
-    try:
-        er = t.eps_revisions
-    except Exception:
-        er = None
+    ee, ee_ft, ee_err = _retry_call(lambda: t.earnings_estimate, retries=2, base_delay=0.6)
+    re_df, re_ft, re_err = _retry_call(lambda: t.revenue_estimate, retries=1, base_delay=0.5)
+    et, et_ft, et_err = _retry_call(lambda: t.eps_trend, retries=2, base_delay=0.6)
+    er, er_ft, er_err = _retry_call(lambda: t.eps_revisions, retries=1, base_delay=0.5)
+
+    for tag, ft, err in [("earnings_estimate", ee_ft, ee_err), ("eps_trend", et_ft, et_err)]:
+        if ft and diag_log is not None:
+            diag_log.append({"stage": f"yahoo_{tag}", "status": ft, "detail": err})
 
     def df_val(df: Any, row_key: str, col_key: str) -> Optional[float]:
         if df is None or getattr(df, "empty", True):
@@ -309,7 +370,6 @@ def _extract_analyst_revisions(t: yf.Ticker, ticker: str, fx: float = 1.0) -> Op
             return _safe_float(df.loc[row_key, col_key])
         return None
 
-    # Use same fiscal year ('0y' = Current FY) consistently across trend, revisions, and estimates
     period_key = "0y"
     fy_label = "Current FY (0y)"
     curr_est = df_val(et, period_key, "current") or df_val(ee, period_key, "avg")
@@ -318,29 +378,28 @@ def _extract_analyst_revisions(t: yf.Ticker, ticker: str, fx: float = 1.0) -> Op
     d60 = df_val(et, period_key, "60daysAgo")
     d90 = df_val(et, period_key, "90daysAgo")
 
-    def rev_pct(curr: Optional[float], prev: Optional[float]) -> Optional[float]:
-        if curr is None or prev is None or prev <= 0:
-            return None
-        return round(((curr / prev) - 1.0) * 100.0, 2)
-
     num_an = _safe_int(df_val(ee, period_key, "numberOfAnalysts"))
     up7 = _safe_int(df_val(er, period_key, "upLast7days"))
     up30 = _safe_int(df_val(er, period_key, "upLast30days"))
     dn7 = _safe_int(df_val(er, period_key, "downLast7Days"))
     dn30 = _safe_int(df_val(er, period_key, "downLast30days"))
 
-    fwd_rev = df_val(re, "0y", "avg")
-    fwd_rev_g = _pct(df_val(re, "0y", "growth"))
-    # Prefer Next FY (+1y) or Current FY (0y) forward growth
+    fwd_rev = df_val(re_df, "0y", "avg")
+    fwd_rev_g = _pct(df_val(re_df, "0y", "growth"))
     fwd_eps = df_val(ee, "0y", "avg")
     fwd_eps_g = _pct(df_val(ee, "0y", "growth"))
     next_eps = df_val(ee, "+1y", "avg")
     next_eps_g = _pct(df_val(ee, "+1y", "growth"))
 
     if all(x is None for x in (curr_est, fwd_rev, fwd_eps, num_an)):
-        return None
+        reason = ee_ft or et_ft or "missing_field"
+        return None, reason
 
-    # Persist real snapshot to SQLite (never synthetic!)
+    r7, _ = _safe_revision_pct(curr_est, d7)
+    r30, r30_note = _safe_revision_pct(curr_est, d30)
+    r60, _ = _safe_revision_pct(curr_est, d60)
+    r90, _ = _safe_revision_pct(curr_est, d90)
+
     save_analyst_snapshot(
         ticker=ticker,
         fiscal_year=fy_label,
@@ -355,33 +414,72 @@ def _extract_analyst_revisions(t: yf.Ticker, ticker: str, fx: float = 1.0) -> Op
     )
     snaps = list_analyst_snapshots(ticker)
 
-    return AnalystRevisionData(
-        fiscal_year_label=fy_label,
-        current_estimate=round(curr_est, 3) if curr_est is not None else None,
-        days_7_ago=round(d7, 3) if d7 is not None else None,
-        days_30_ago=round(d30, 3) if d30 is not None else None,
-        days_60_ago=round(d60, 3) if d60 is not None else None,
-        days_90_ago=round(d90, 3) if d90 is not None else None,
-        rev_7d_pct=rev_pct(curr_est, d7),
-        rev_30d_pct=rev_pct(curr_est, d30),
-        rev_60d_pct=rev_pct(curr_est, d60),
-        rev_90d_pct=rev_pct(curr_est, d90),
-        num_analysts=num_an,
-        up_7d=up7,
-        up_30d=up30,
-        down_7d=dn7,
-        down_30d=dn30,
-        forward_revenue=round(fwd_rev * fx, 2) if fwd_rev is not None else None,
-        forward_revenue_growth=fwd_rev_g,
-        forward_eps=round(fwd_eps, 3) if fwd_eps is not None else None,
-        forward_eps_growth=fwd_eps_g,
-        next_fy_eps=round(next_eps, 3) if next_eps is not None else None,
-        next_fy_eps_growth=next_eps_g,
-        source="Yahoo Finance 分析員共識",
-        retrieved_at=now_iso,
-        snapshot_count=len(snaps),
-        snapshots=snaps,
+    # If provider didn't return 30d/60d/90d history, check our own real daily snapshots (same fiscal year only!)
+    if d30 is None and len(snaps) >= 2:
+        # Look for a snapshot >= 25 days older in the same fiscal_year
+        today_dt = datetime.now(timezone.utc).date()
+        for sn in snaps:
+            if sn.get("fiscal_year") != fy_label or sn.get("current_estimate") is None:
+                continue
+            try:
+                sd = datetime.strptime(sn["snapshot_date"], "%Y-%m-%d").date()
+                delta = (today_dt - sd).days
+                if 25 <= delta <= 40 and d30 is None:
+                    d30 = float(sn["current_estimate"])
+                    r30, r30_note = _safe_revision_pct(curr_est, d30)
+            except Exception:
+                continue
+
+    return (
+        AnalystRevisionData(
+            fiscal_year_label=fy_label,
+            currency=trading_ccy,
+            current_estimate=round(curr_est, 3) if curr_est is not None else None,
+            days_7_ago=round(d7, 3) if d7 is not None else None,
+            days_30_ago=round(d30, 3) if d30 is not None else None,
+            days_60_ago=round(d60, 3) if d60 is not None else None,
+            days_90_ago=round(d90, 3) if d90 is not None else None,
+            rev_7d_pct=r7,
+            rev_30d_pct=r30,
+            rev_60d_pct=r60,
+            rev_90d_pct=r90,
+            rev_30d_note=r30_note,
+            num_analysts=num_an,
+            up_7d=up7,
+            up_30d=up30,
+            down_7d=dn7,
+            down_30d=dn30,
+            forward_revenue=round(fwd_rev * fx, 2) if fwd_rev is not None else None,
+            forward_revenue_growth=fwd_rev_g,
+            forward_eps=round(fwd_eps, 3) if fwd_eps is not None else None,
+            forward_eps_growth=fwd_eps_g,
+            next_fy_eps=round(next_eps, 3) if next_eps is not None else None,
+            next_fy_eps_growth=next_eps_g,
+            source="Yahoo Finance 分析員共識",
+            retrieved_at=now_iso,
+            stale=False,
+            snapshot_count=len(snaps),
+            snapshots=snaps,
+        ),
+        None,
     )
+
+
+def _extract_splits_after(t: yf.Ticker, as_of_date: Optional[str]) -> List[Dict[str, Any]]:
+    if not as_of_date:
+        return []
+    try:
+        sp = t.splits
+        if sp is None or getattr(sp, "empty", True):
+            return []
+        out = []
+        for idx, val in sp.items():
+            dt_s = idx.strftime("%Y-%m-%d") if hasattr(idx, "strftime") else str(idx)[:10]
+            if dt_s > as_of_date and float(val) != 0:
+                out.append({"date": dt_s, "ratio": round(float(val), 4)})
+        return out
+    except Exception:
+        return []
 
 
 def _build_data_quality(
@@ -389,6 +487,7 @@ def _build_data_quality(
     sec_url: Optional[str],
     yahoo_url: str,
     discrepancies: List[str],
+    consensus_fail_type: Optional[str] = None,
 ) -> DataQualitySummary:
     now_iso = stock.updated_at or datetime.now(timezone.utc).isoformat()
     fy_lbl = f"FY{stock.historical[-1].year}" if stock.historical else None
@@ -396,26 +495,37 @@ def _build_data_quality(
     fin_src = "SEC EDGAR 10-K/20-F" if sec_ok else ("Yahoo Finance Financials" if stock.historical else "資料不足")
     fin_url = sec_url if sec_ok else yahoo_url
 
-    checks: List[Tuple[str, str, Any, str, Optional[str], Optional[str], str, Optional[str], str]] = [
-        ("price", "最新股價", stock.price, "Yahoo Finance 即時市場報價", yahoo_url, "最新交易日", stock.trading_currency, "Market Quote", "verified" if stock.price else "failed"),
-        ("market_cap", "總市值", stock.market_cap, "Yahoo Finance 即時市場報價", yahoo_url, "最新交易日", "USD", "Price × Shares Outstanding", "verified" if stock.market_cap else "insufficient"),
-        ("revenue_1y", "年度營收成長 (1Y)", stock.revenue_growth_detail.annual_1y if stock.revenue_growth_detail else None, fin_src, fin_url, fy_lbl, "%", "(Current FY Rev / Prev FY Rev - 1) × 100", "verified" if (sec_ok and stock.revenue_growth_detail and stock.revenue_growth_detail.annual_1y is not None) else ("recheck" if (stock.revenue_growth_detail and stock.revenue_growth_detail.annual_1y is not None) else "insufficient")),
-        ("revenue_cagr_3y", "營收 3 年 CAGR", stock.revenue_growth_detail.cagr_3y if stock.revenue_growth_detail else None, fin_src, fin_url, fy_lbl, "%", "[(FY Rev / FY-3 Rev)^(1/3) - 1] × 100", "verified" if (sec_ok and stock.revenue_growth_detail and stock.revenue_growth_detail.cagr_3y is not None) else "insufficient"),
-        ("revenue_cagr_5y", "營收 5 年 CAGR", stock.revenue_growth_detail.cagr_5y if stock.revenue_growth_detail else None, fin_src, fin_url, fy_lbl, "%", "[(FY Rev / FY-5 Rev)^(1/5) - 1] × 100", "verified" if (sec_ok and stock.revenue_growth_detail and stock.revenue_growth_detail.cagr_5y is not None) else "insufficient"),
-        ("eps_1y", "年度 EPS 成長 (GAAP Diluted)", stock.eps_growth_detail.annual_1y if stock.eps_growth_detail else None, fin_src, fin_url, fy_lbl, "%", "(Current FY Diluted EPS / Prev FY Diluted EPS - 1) × 100", "verified" if (sec_ok and stock.eps_growth_detail and stock.eps_growth_detail.annual_1y is not None) else "insufficient"),
-        ("fcf_annual", "年度自由現金流 (FCF)", stock.cash_flow_detail.annual_fcf if stock.cash_flow_detail else None, fin_src, fin_url, fy_lbl, "USD", "Operating Cash Flow - Cash Capital Expenditure", "verified" if (sec_ok and stock.cash_flow_detail and stock.cash_flow_detail.annual_fcf is not None) else ("recheck" if (stock.cash_flow_detail and stock.cash_flow_detail.annual_fcf is not None) else "insufficient")),
-        ("roic_3y", "ROIC 3 年平均", stock.roic_detail.avg_3y if stock.roic_detail else None, fin_src, fin_url, fy_lbl, "%", "Mean(NOPAT / Avg Invested Capital) over 3 FYs", "verified" if (sec_ok and stock.roic_detail and stock.roic_detail.avg_3y is not None) else "insufficient"),
-        ("roa", "資產報酬率 (ROA)", stock.roa, fin_src, fin_url, fy_lbl, "%", "Net Income / Average Total Assets × 100", "verified" if (sec_ok and stock.roa is not None) else ("recheck" if stock.roa is not None else "insufficient")),
-        ("debt_to_equity", "負債權益比 (D/E)", stock.debt_to_equity, fin_src, fin_url, fy_lbl, "x", "Total Interest-Bearing Debt / Shareholders' Equity", "verified" if (sec_ok and stock.debt_to_equity is not None) else ("recheck" if stock.debt_to_equity is not None else "insufficient")),
-        ("forward_eps", "分析員預估 EPS (0y)", stock.analyst_revisions.forward_eps if stock.analyst_revisions else None, "Yahoo Finance 分析員共識", yahoo_url, "Current FY (0y)", stock.trading_currency, "Consensus Mean EPS", "verified" if (stock.analyst_revisions and stock.analyst_revisions.forward_eps is not None) else "insufficient"),
-        ("eps_rev_30d", "30 日盈利預測修正", stock.analyst_revisions.rev_30d_pct if stock.analyst_revisions else None, "Yahoo Finance 分析員共識", yahoo_url, "Current FY (0y)", "%", "(Current Est / 30d Ago Est - 1) × 100", "verified" if (stock.analyst_revisions and stock.analyst_revisions.rev_30d_pct is not None) else "insufficient"),
+    mc_det = stock.market_cap_detail
+    mc_src = mc_det.source if mc_det else "資料不足"
+    mc_formula = mc_det.formula if mc_det else "Direct Market Cap 或 Price × Verified SEC Common Shares"
+    mc_status = mc_det.status if mc_det else ("verified" if stock.market_cap else "insufficient")
+    mc_note = (mc_det.note or mc_det.failure_reason) if mc_det else None
+
+    ar = stock.analyst_revisions
+    ar_stale = bool(ar and ar.stale)
+    ar_status_eps = "recheck" if ar_stale else ("verified" if (ar and ar.forward_eps is not None) else "insufficient")
+    ar_status_rev = "recheck" if ar_stale else ("verified" if (ar and ar.rev_30d_pct is not None) else "insufficient")
+
+    checks = [
+        ("price", "最新股價", stock.price, "Yahoo Finance 市場報價", yahoo_url, stock.trade_date or "最新交易日", stock.trading_currency, "Last Trade / Official Close", "verified" if stock.price else "failed", False, None, None),
+        ("market_cap", f"總市值（{mc_det.label if mc_det else '資料不足'}）", stock.market_cap, mc_src, sec_url if (mc_det and mc_det.method == "derived") else yahoo_url, mc_det.shares_as_of_date if (mc_det and mc_det.shares_as_of_date) else (stock.trade_date or "最新交易日"), stock.trading_currency, mc_formula, mc_status, bool(mc_det and mc_det.stale), None, mc_note),
+        ("revenue_1y", "年度營收成長 (1Y)", stock.revenue_growth_detail.annual_1y if stock.revenue_growth_detail else None, fin_src, fin_url, fy_lbl, "%", "(Current FY Rev / Prev FY Rev - 1) × 100", "verified" if (sec_ok and stock.revenue_growth_detail and stock.revenue_growth_detail.annual_1y is not None) else ("recheck" if (stock.revenue_growth_detail and stock.revenue_growth_detail.annual_1y is not None) else "insufficient"), False, None, None),
+        ("revenue_cagr_3y", "營收 3 年 CAGR", stock.revenue_growth_detail.cagr_3y if stock.revenue_growth_detail else None, fin_src, fin_url, fy_lbl, "%", "[(FY Rev / FY-3 Rev)^(1/3) - 1] × 100", "verified" if (sec_ok and stock.revenue_growth_detail and stock.revenue_growth_detail.cagr_3y is not None) else ("recheck" if (stock.revenue_growth_detail and stock.revenue_growth_detail.cagr_3y is not None) else "insufficient"), False, None, None),
+        ("revenue_cagr_5y", "營收 5 年 CAGR", stock.revenue_growth_detail.cagr_5y if stock.revenue_growth_detail else None, fin_src, fin_url, fy_lbl, "%", "[(FY Rev / FY-5 Rev)^(1/5) - 1] × 100", "verified" if (sec_ok and stock.revenue_growth_detail and stock.revenue_growth_detail.cagr_5y is not None) else "insufficient", False, None, None),
+        ("eps_1y", "年度 EPS 成長 (GAAP Diluted)", stock.eps_growth_detail.annual_1y if stock.eps_growth_detail else None, fin_src, fin_url, fy_lbl, "%", "(Current FY Diluted EPS / Prev FY Diluted EPS - 1) × 100", "verified" if (sec_ok and stock.eps_growth_detail and stock.eps_growth_detail.annual_1y is not None) else ("recheck" if (stock.eps_growth_detail and stock.eps_growth_detail.annual_1y is not None) else "insufficient"), False, None, stock.eps_growth_detail.annual_1y_note if stock.eps_growth_detail else None),
+        ("fcf_annual", "年度自由現金流 (FCF)", stock.cash_flow_detail.annual_fcf if stock.cash_flow_detail else None, fin_src, fin_url, fy_lbl, "USD", "Operating Cash Flow - Cash Capital Expenditure", "verified" if (sec_ok and stock.cash_flow_detail and stock.cash_flow_detail.annual_fcf is not None) else ("recheck" if (stock.cash_flow_detail and stock.cash_flow_detail.annual_fcf is not None) else "insufficient"), False, None, None),
+        ("roic_3y", "ROIC 3 年平均", stock.roic_detail.avg_3y if stock.roic_detail else None, fin_src, fin_url, fy_lbl, "%", "Mean(NOPAT / Avg Invested Capital) over 3 FYs", "verified" if (sec_ok and stock.roic_detail and stock.roic_detail.avg_3y is not None) else ("recheck" if (stock.roic_detail and stock.roic_detail.avg_3y is not None) else "insufficient"), False, None, None),
+        ("roa", "資產報酬率 (ROA)", stock.roa, fin_src, fin_url, fy_lbl, "%", "Net Income / Average Total Assets × 100", "verified" if (sec_ok and stock.roa is not None) else ("recheck" if stock.roa is not None else "insufficient"), False, None, None),
+        ("debt_to_equity", "負債權益比 (D/E)", stock.debt_to_equity, fin_src, fin_url, fy_lbl, "x", "Total Interest-Bearing Debt / Shareholders' Equity", "verified" if (sec_ok and stock.debt_to_equity is not None) else ("recheck" if stock.debt_to_equity is not None else "insufficient"), False, None, None),
+        ("forward_eps", "分析員預估 EPS (0y)", ar.forward_eps if ar else None, "Yahoo Finance 分析員共識" if ar else "資料不足", yahoo_url, ar.fiscal_year_label if ar else "Current FY (0y)", stock.trading_currency, "Consensus Mean EPS (0y)", ar_status_eps, ar_stale, consensus_fail_type if not ar else None, ar.stale_note if ar_stale else (f"供應商未回傳 ({consensus_fail_type})" if (not ar and consensus_fail_type) else None)),
+        ("eps_rev_30d", "30 日盈利預測修正", ar.rev_30d_pct if ar else None, "Yahoo Finance 分析員共識" if ar else "資料不足", yahoo_url, ar.fiscal_year_label if ar else "Current FY (0y)", "%", "(Current Est / 30d Ago Est - 1) × 100", ar_status_rev, ar_stale, consensus_fail_type if not ar else None, ar.stale_note if ar_stale else (ar.rev_30d_note if ar else None)),
     ]
 
     prov_list: List[FieldProvenance] = []
     missing_fields: List[str] = []
     counts = {"verified": 0, "recheck": 0, "discrepancy": 0, "failed": 0, "insufficient": 0}
 
-    for fkey, flbl, fval, fsrc, furl, fper, funit, fform, fstat in checks:
+    for fkey, flbl, fval, fsrc, furl, fper, funit, fform, fstat, is_stale, ftype, fnote in checks:
         if fval is None and fstat != "failed":
             fstat = "insufficient"
             missing_fields.append(flbl)
@@ -431,9 +541,15 @@ def _build_data_quality(
                 currency=stock.trading_currency if funit == "USD" else funit,
                 unit=funit,
                 retrieved_at=now_iso,
+                last_attempt_at=now_iso,
+                last_success_at=now_iso if (fval is not None and not is_stale) else (stock.updated_at if is_stale else None),
                 market_data_timestamp=stock.market_data_timestamp,
+                trade_date=stock.trade_date,
                 formula=fform,
                 status=fstat,
+                stale=is_stale,
+                failure_type=ftype,
+                note=fnote,
             )
         )
 
@@ -442,8 +558,7 @@ def _build_data_quality(
         overall = "failed"
     elif discrepancies:
         overall = "discrepancy"
-        counts["discrepancy"] += len(discrepancies)
-    elif sec_ok and completeness >= 80:
+    elif sec_ok and completeness >= 80 and counts["recheck"] == 0:
         overall = "verified"
     elif completeness >= 50:
         overall = "recheck"
@@ -469,60 +584,186 @@ def fetch_stock_from_yahoo(ticker: str) -> StockMetrics:
     symbol = _normalize_symbol(ticker)
     yahoo_url = f"https://finance.yahoo.com/quote/{symbol}"
     now_iso = datetime.now(timezone.utc).isoformat()
+    diag_log: List[Dict[str, Any]] = []
+
+    # Load previous LIVE cached record for safe field-level preservation (NEVER use seed template as live!)
+    cached_row = load_cached_stock(symbol)
+    prev_live: Optional[StockMetrics] = None
+    if cached_row and cached_row.get("is_live") and not getattr(cached_row["stock"], "is_seed_template", False):
+        prev_live = cached_row["stock"]
 
     t = yf.Ticker(symbol)
-    info = t.info or {}
 
-    price = _safe_float(
-        info.get("currentPrice")
-        or info.get("regularMarketPrice")
-        or info.get("previousClose")
+    # 1. Fetch Yahoo quoteSummary (info) + fast_info + 1Y price history independently with retry & diagnostics
+    info_raw, info_ft, info_err = _retry_call(lambda: t.info, retries=2, base_delay=0.6)
+    info: Dict[str, Any] = info_raw if isinstance(info_raw, dict) else {}
+    if not info:
+        diag_log.append({"stage": "yahoo_info", "status": info_ft or "missing_field", "detail": info_err or "quoteSummary returned empty dict"})
+
+    fi_raw, fi_ft, fi_err = _retry_call(lambda: dict(t.fast_info) if t.fast_info is not None else {}, retries=1, base_delay=0.4)
+    fast_info: Dict[str, Any] = fi_raw if isinstance(fi_raw, dict) else {}
+    if not fast_info:
+        # Try attribute access fallback on fast_info object
+        try:
+            fi_obj = t.fast_info
+            if fi_obj is not None:
+                fast_info = {
+                    "marketCap": _safe_float(getattr(fi_obj, "market_cap", None)),
+                    "shares": _safe_float(getattr(fi_obj, "shares", None)),
+                    "lastPrice": _safe_float(getattr(fi_obj, "last_price", None)),
+                    "previousClose": _safe_float(getattr(fi_obj, "previous_close", None)),
+                    "yearHigh": _safe_float(getattr(fi_obj, "year_high", None)),
+                    "yearLow": _safe_float(getattr(fi_obj, "year_low", None)),
+                    "currency": getattr(fi_obj, "currency", None),
+                }
+        except Exception as exc:
+            diag_log.append({"stage": "yahoo_fast_info", "status": _classify_exception(exc), "detail": str(exc)[:160]})
+
+    hist_1y, hist_ft, hist_err = _retry_call(lambda: t.history(period="1y"), retries=2, base_delay=0.5)
+    if hist_1y is None or getattr(hist_1y, "empty", True):
+        hist_1y, _, _ = _retry_call(lambda: t.history(period="5d"), retries=1, base_delay=0.4)
+
+    # Extract actual market close price, previous close, 52W range, and ACTUAL trading date (never Sunday fetch time!)
+    hist_price = None
+    hist_prev_close = None
+    hist_trade_date: Optional[str] = None
+    hist_trade_ts: Optional[str] = None
+    hist_52h = None
+    hist_52l = None
+    if hist_1y is not None and not getattr(hist_1y, "empty", True):
+        hist_price = _safe_float(hist_1y["Close"].iloc[-1])
+        if len(hist_1y) >= 2:
+            hist_prev_close = _safe_float(hist_1y["Close"].iloc[-2])
+        last_idx = hist_1y.index[-1]
+        if hasattr(last_idx, "strftime"):
+            hist_trade_date = last_idx.strftime("%Y-%m-%d")
+            # Market close timestamp on actual trading day (not weekend retrieval time!)
+            hist_trade_ts = f"{hist_trade_date}T21:00:00+00:00"
+        hist_52h = _safe_float(hist_1y["High"].max()) if "High" in hist_1y.columns else None
+        hist_52l = _safe_float(hist_1y["Low"].min()) if "Low" in hist_1y.columns else None
+
+    price = (
+        _safe_float(info.get("currentPrice") or info.get("regularMarketPrice"))
+        or _safe_float(fast_info.get("lastPrice") or fast_info.get("last_price"))
+        or hist_price
+        or _safe_float(info.get("previousClose"))
     )
     if price is None or price <= 0:
-        hist = t.history(period="5d")
-        if hist is not None and not hist.empty:
-            price = _safe_float(hist["Close"].iloc[-1])
-    if price is None or price <= 0:
-        record_update_log(symbol, ok=False, error=f"找不到 {symbol} 的有效報價")
+        record_update_log(symbol, ok=False, error=f"找不到 {symbol} 的有效報價 ({info_ft or hist_ft or 'empty'})")
         raise ValueError(f"找不到美股代號 {symbol} 的有效報價資料")
 
-    prev_close = _safe_float(info.get("previousClose") or info.get("regularMarketPreviousClose"))
+    quote_source = (
+        "Yahoo Finance (quoteSummary)" if info.get("currentPrice") or info.get("regularMarketPrice")
+        else ("Yahoo Finance (fast_info)" if fast_info.get("lastPrice") or fast_info.get("last_price") else "Yahoo Finance (Historical Close)")
+    )
+
+    prev_close = (
+        _safe_float(info.get("previousClose") or info.get("regularMarketPreviousClose"))
+        or _safe_float(fast_info.get("previousClose") or fast_info.get("previous_close"))
+        or hist_prev_close
+    )
     change_pct = round(((price - prev_close) / prev_close) * 100.0, 2) if (prev_close and prev_close > 0) else None
 
     reg_time = info.get("regularMarketTime")
-    market_ts = datetime.fromtimestamp(reg_time, tz=timezone.utc).isoformat() if isinstance(reg_time, (int, float)) else now_iso
+    if isinstance(reg_time, (int, float)) and reg_time > 0:
+        dt_reg = datetime.fromtimestamp(reg_time, tz=timezone.utc)
+        market_ts = dt_reg.isoformat()
+        trade_date = dt_reg.strftime("%Y-%m-%d")
+    else:
+        trade_date = hist_trade_date or (prev_live.trade_date if prev_live else None)
+        market_ts = hist_trade_ts or (prev_live.market_data_timestamp if prev_live else None)
 
-    trading_ccy = str(info.get("currency") or "USD").upper()
-    fin_ccy = str(info.get("financialCurrency") or trading_ccy).upper()
-    is_adr = (fin_ccy != trading_ccy) or ("adr" in str(info.get("longName") or "").lower()) or (symbol in ("TSM", "BABA", "NVO", "ASML", "SONY", "SAP", "SHOP"))
+    trading_ccy = str(info.get("currency") or fast_info.get("currency") or (prev_live.trading_currency if prev_live else "USD")).upper()
+    fin_ccy = str(info.get("financialCurrency") or (prev_live.financial_currency if prev_live else trading_ccy)).upper()
+    is_adr = (
+        (fin_ccy != trading_ccy)
+        or ("adr" in str(info.get("longName") or "").lower())
+        or (symbol in ("TSM", "BABA", "NVO", "ASML", "SONY", "SAP", "SHOP"))
+        or (prev_live.is_adr if prev_live else False)
+    )
+    is_multi_class = symbol in MULTI_CLASS_ISSUERS
     fx_rate = _get_fx_rate_to_usd(fin_ccy) if fin_ccy != "USD" else 1.0
 
-    market_cap = _safe_float(info.get("marketCap"))
-    shares_out = _safe_float(info.get("sharesOutstanding"))
+    direct_info_mcap = _safe_float(info.get("marketCap"))
+    direct_fast_mcap = _safe_float(fast_info.get("marketCap") or fast_info.get("market_cap"))
+    shares_out = _safe_float(info.get("sharesOutstanding")) or _safe_float(fast_info.get("shares"))
 
-    raw_sector = str(info.get("sector") or (SEED_STOCKS[symbol].sector if symbol in SEED_STOCKS else "Information Technology"))
+    raw_sector = str(
+        info.get("sector")
+        or (prev_live.gics_sector if prev_live else None)
+        or (SEED_STOCKS[symbol].sector if symbol in SEED_STOCKS else "Information Technology")
+    )
     gics_sec = normalize_gics_sector(raw_sector)
-    beta_val = round(_safe_float(info.get("beta")), 2) if _safe_float(info.get("beta")) is not None else None
+    beta_val = (
+        round(_safe_float(info.get("beta")), 2)
+        if _safe_float(info.get("beta")) is not None
+        else (prev_live.beta if prev_live else None)
+    )
     est_wacc = round(max(7.0, min(12.5, 4.0 + (beta_val if beta_val and 0.4 <= beta_val <= 2.4 else 1.05) * 4.5)), 2)
 
-    # 1. Fetch official audited US SEC EDGAR 10-K / 20-F / 10-Q
+    # 2. Fetch SEC EDGAR first (so we ALSO have verified SEC common shares outstanding for Market Cap resolution!)
+    provisional_mcap = direct_info_mcap or direct_fast_mcap or (prev_live.market_cap if prev_live else None)
     sec_bundle = fetch_sec_edgar_bundle(
         symbol,
         gics_sec,
-        market_cap,
+        provisional_mcap,
         wacc_pct=est_wacc,
         financial_currency=fin_ccy,
         fx_rate_to_usd=fx_rate,
         is_adr=is_adr,
     )
+    sec_common_shares = sec_bundle.get("sec_common_shares") if sec_bundle else None
+    splits_after = _extract_splits_after(t, sec_common_shares.get("as_of_date")) if sec_common_shares else []
 
-    # 2. Fetch Yahoo historical & quarterly statements + analyst estimates/revisions
+    mcap_failures: List[str] = []
+    if direct_info_mcap is None:
+        mcap_failures.append(f"Yahoo quoteSummary marketCap 缺失 ({info_ft or 'empty'})")
+    if direct_fast_mcap is None:
+        mcap_failures.append(f"Yahoo fast_info marketCap 缺失 ({fi_ft or 'empty'})")
+
+    mcap_detail = resolve_market_cap(
+        ticker=symbol,
+        price=price,
+        price_currency=trading_ccy,
+        trading_currency=trading_ccy,
+        quote_timestamp=market_ts,
+        trade_date=trade_date,
+        quote_source=quote_source,
+        direct_info_mcap=direct_info_mcap,
+        direct_fast_info_mcap=direct_fast_mcap,
+        sec_common_shares=sec_common_shares,
+        is_adr=is_adr,
+        is_multi_class=is_multi_class,
+        splits_after_shares_date=splits_after,
+        prev_live_mcap=prev_live.market_cap if prev_live else None,
+        prev_live_mcap_detail=prev_live.market_cap_detail if prev_live else None,
+        prev_live_updated_at=prev_live.updated_at if prev_live else None,
+        failure_reasons=mcap_failures,
+    )
+    market_cap = mcap_detail.value
+    if shares_out is None and mcap_detail.shares_used:
+        shares_out = mcap_detail.shares_used
+
+    # If Market Cap was newly derived and SEC Z-score had no provisional mcap, recompute Z-score cleanly
+    if sec_bundle and not sec_bundle.get("partial_only") and market_cap and provisional_mcap is None:
+        sec_bundle = fetch_sec_edgar_bundle(
+            symbol, gics_sec, market_cap, wacc_pct=est_wacc,
+            financial_currency=fin_ccy, fx_rate_to_usd=fx_rate, is_adr=is_adr,
+        ) or sec_bundle
+
+    # 3. Yahoo statements + Analyst Consensus (with field-level stale preservation!)
     yh_hist = _extract_yahoo_historical(t, fx=fx_rate, is_adr=is_adr)
     yh_quarterly, yh_ttm_fcf, yh_ttm_rev = _extract_yahoo_quarterly(t, fx=fx_rate, is_adr=is_adr)
-    analyst_rev = _extract_analyst_revisions(t, symbol, fx=fx_rate)
+    analyst_rev, consensus_fail_type = _extract_analyst_revisions(t, symbol, fx=fx_rate, trading_ccy=trading_ccy, diag_log=diag_log)
+
+    if analyst_rev is None and prev_live and prev_live.analyst_revisions:
+        preserved_ar = prev_live.analyst_revisions.model_copy(deep=True)
+        preserved_ar.stale = True
+        preserved_ar.stale_note = f"本次共識抓取失敗（{consensus_fail_type or 'missing_field'}），暫保留前次有效快照（{prev_live.updated_at or '未知'}）供參考"
+        analyst_rev = preserved_ar
 
     discrepancies: List[str] = []
-    sec_url: Optional[str] = None
+    sec_url: Optional[str] = sec_bundle["sec_url"] if sec_bundle else None
     historical: List[HistoricalYear] = []
     quarterly: List[QuarterlyPeriod] = []
 
@@ -531,10 +772,9 @@ def fetch_stock_from_yahoo(ticker: str) -> StockMetrics:
     cf_detail: Optional[CashFlowMetrics] = None
     roic_detail: Optional[RoicMetrics] = None
     quality_diag = None
-    data_source_label = "Yahoo Finance 即時"
+    data_source_label = "Yahoo Finance 市場與財報數據"
 
-    if sec_bundle:
-        sec_url = sec_bundle["sec_url"]
+    if sec_bundle and not sec_bundle.get("partial_only"):
         historical = sec_bundle["historical"]
         quarterly = sec_bundle["quarterly"] or yh_quarterly
         rev_detail = sec_bundle["revenue_growth_detail"]
@@ -542,32 +782,21 @@ def fetch_stock_from_yahoo(ticker: str) -> StockMetrics:
         cf_detail = sec_bundle["cash_flow_detail"]
         roic_detail = sec_bundle["roic_detail"]
         quality_diag = sec_bundle["diagnostics"]
-        data_source_label = "SEC EDGAR 官方財報 + Yahoo 即時"
+        data_source_label = "SEC EDGAR 官方財報 + Yahoo 市場數據"
 
-        # Fill any missing annual buyback/dividend/FCF tags from Yahoo cashflow (never overwriting SEC!)
         yh_by_yr = {h.year: h for h in yh_hist}
         for sh in historical:
             yh = yh_by_yr.get(sh.year)
             if yh:
-                if sh.share_buybacks is None:
-                    sh.share_buybacks = yh.share_buybacks
-                if sh.dividends_paid is None:
-                    sh.dividends_paid = yh.dividends_paid
-                if sh.free_cash_flow is None:
-                    sh.free_cash_flow = yh.free_cash_flow
-                if sh.operating_cash_flow is None:
-                    sh.operating_cash_flow = yh.operating_cash_flow
-                if sh.capex is None:
-                    sh.capex = yh.capex
-                if sh.revenue is None:
-                    sh.revenue = yh.revenue
-                if sh.net_income is None:
-                    sh.net_income = yh.net_income
+                for attr in ("share_buybacks", "dividends_paid", "free_cash_flow", "operating_cash_flow", "capex", "revenue", "net_income"):
+                    if getattr(sh, attr) is None:
+                        setattr(sh, attr, getattr(yh, attr))
     else:
-        historical = yh_hist
-        quarterly = yh_quarterly
+        historical = yh_hist or (prev_live.historical if prev_live else [])
+        quarterly = yh_quarterly or (prev_live.quarterly if prev_live else [])
+        if sec_bundle and sec_bundle.get("partial_only"):
+            data_source_label = "Yahoo 財報 + SEC 10-Q 股數"
 
-    # Ensure ADR annual EPS is represented in USD per ADR share when SEC/Yahoo had ordinary shares
     if is_adr and shares_out and shares_out > 0:
         for h in historical:
             if h.eps is None and h.net_income is not None:
@@ -576,10 +805,10 @@ def fetch_stock_from_yahoo(ticker: str) -> StockMetrics:
     latest_h = historical[-1] if historical else None
     prev_h = historical[-2] if len(historical) >= 2 else None
 
-    # --- 3.1 Revenue Growth reconciliation ---
+    # --- Revenue Growth ---
     yh_q_rev_g = _pct(info.get("revenueGrowth"))
     if rev_detail is None:
-        rev_detail = RevenueGrowthMetrics(quarterly_yoy=yh_q_rev_g)
+        rev_detail = RevenueGrowthMetrics(quarterly_yoy=yh_q_rev_g, ttm_revenue=yh_ttm_rev)
         if latest_h and prev_h and latest_h.revenue and prev_h.revenue and prev_h.revenue > 0:
             rev_detail.annual_1y = round((latest_h.revenue / prev_h.revenue - 1.0) * 100.0, 2)
             rev_detail.current_fy = latest_h.year
@@ -588,6 +817,8 @@ def fetch_stock_from_yahoo(ticker: str) -> StockMetrics:
             rev_detail.prev_fy_revenue = prev_h.revenue
         if len(historical) >= 4 and historical[-1].revenue and historical[-4].revenue and historical[-4].revenue > 0:
             rev_detail.cagr_3y = round(((historical[-1].revenue / historical[-4].revenue) ** (1.0 / 3.0) - 1.0) * 100.0, 2)
+        if len(historical) >= 6 and historical[-1].revenue and historical[-6].revenue and historical[-6].revenue > 0:
+            rev_detail.cagr_5y = round(((historical[-1].revenue / historical[-6].revenue) ** (1.0 / 5.0) - 1.0) * 100.0, 2)
     else:
         if rev_detail.quarterly_yoy is None:
             rev_detail.quarterly_yoy = yh_q_rev_g
@@ -596,7 +827,7 @@ def fetch_stock_from_yahoo(ticker: str) -> StockMetrics:
     if analyst_rev and analyst_rev.forward_revenue_growth is not None:
         rev_detail.forward_growth = analyst_rev.forward_revenue_growth
 
-    # --- 3.2 EPS Growth reconciliation ---
+    # --- EPS Growth ---
     yh_q_eps_g = _pct(info.get("earningsGrowth"))
     if eps_detail is None:
         eps_detail = EpsGrowthMetrics(quarterly_yoy=yh_q_eps_g)
@@ -611,6 +842,8 @@ def fetch_stock_from_yahoo(ticker: str) -> StockMetrics:
                 eps_detail.annual_1y_note = "N/M（持續虧損）"
             eps_detail.current_fy_eps = latest_h.eps
             eps_detail.prev_fy_eps = prev_h.eps
+        if len(historical) >= 4 and historical[-1].eps and historical[-4].eps and historical[-1].eps > 0 and historical[-4].eps > 0:
+            eps_detail.cagr_3y = round(((historical[-1].eps / historical[-4].eps) ** (1.0 / 3.0) - 1.0) * 100.0, 2)
     else:
         if eps_detail.quarterly_yoy is None:
             eps_detail.quarterly_yoy = yh_q_eps_g
@@ -620,7 +853,20 @@ def fetch_stock_from_yahoo(ticker: str) -> StockMetrics:
     if analyst_rev and analyst_rev.forward_eps_growth is not None:
         eps_detail.forward_growth = analyst_rev.forward_eps_growth
 
-    # --- 3.3 Free Cash Flow reconciliation (Annual OCF - CapEx vs TTM vs Yahoo Levered FCF) ---
+    # --- ROIC Detail fallback when SEC 10-K absent (e.g. XOM 2026 CIK) ---
+    if roic_detail is None and historical:
+        r_vals = [h.roic for h in historical[-3:] if h.roic is not None]
+        avg_3 = round(sum(r_vals) / len(r_vals), 2) if len(r_vals) == 3 else None
+        lat_r = latest_h.roic if latest_h else None
+        roic_detail = RoicMetrics(
+            latest_fy=lat_r,
+            avg_3y=avg_3,
+            wacc=est_wacc,
+            roic_minus_wacc=round(lat_r - est_wacc, 2) if lat_r is not None else None,
+            status="優異" if (avg_3 or lat_r or 0) >= 15 else ("良好" if (avg_3 or lat_r or 0) >= 10 else ("資料不足" if lat_r is None else "普通")),
+        )
+
+    # --- Free Cash Flow ---
     yh_levered_fcf_raw = _safe_float(info.get("freeCashflow"))
     yh_levered_fcf = round(yh_levered_fcf_raw * fx_rate, 2) if yh_levered_fcf_raw is not None else None
     if cf_detail is None:
@@ -632,51 +878,56 @@ def fetch_stock_from_yahoo(ticker: str) -> StockMetrics:
             fcf_margin=latest_h.fcf_margin if latest_h else None,
             fcf_yield=round((ann_fcf / market_cap) * 100.0, 2) if (ann_fcf is not None and market_cap and market_cap > 0) else None,
         )
+    else:
+        if cf_detail.annual_fcf is not None and market_cap and market_cap > 0:
+            cf_detail.fcf_yield = round((cf_detail.annual_fcf / market_cap) * 100.0, 2)
     cf_detail.ttm_fcf = yh_ttm_fcf
     cf_detail.levered_fcf = yh_levered_fcf
     if cf_detail.annual_fcf is not None and yh_levered_fcf is not None and abs(cf_detail.annual_fcf) > 1e6:
-        diff_ratio = abs(cf_detail.annual_fcf - yh_levered_fcf) / abs(cf_detail.annual_fcf)
-        if diff_ratio >= 0.10:
+        if abs(cf_detail.annual_fcf - yh_levered_fcf) / abs(cf_detail.annual_fcf) >= 0.10:
             cf_detail.vendor_diff_note = (
-                f"SEC 年度 FCF (OCF − CapEx) 為 ${cf_detail.annual_fcf/1e9:.2f}B，"
-                f"與 Yahoo Finance Levered FCF (${yh_levered_fcf/1e9:.2f}B) 存在口徑差異（Yahoo 額外調整營運資金與債務利息項目）；本系統預設採用 SEC 標準 FCF。"
+                f"標準年度 FCF (OCF − CapEx) 為 ${cf_detail.annual_fcf/1e9:.2f}B，"
+                f"與 Yahoo Levered FCF (${yh_levered_fcf/1e9:.2f}B) 存在口徑差異；本系統預設採用標準 FCF。"
             )
-            discrepancies.append(f"FCF 口徑差異：SEC 年度 FCF (${cf_detail.annual_fcf/1e9:.1f}B) vs Yahoo Levered FCF (${yh_levered_fcf/1e9:.1f}B)")
+            discrepancies.append(f"FCF 口徑差異：標準年度 FCF (${cf_detail.annual_fcf/1e9:.1f}B) vs Yahoo Levered FCF (${yh_levered_fcf/1e9:.1f}B)")
 
-    # --- 3.4 / 3.5 / 3.6 ROA, ROE, Margins, D/E, Current Ratio (SEC first, strictly consistent!) ---
-    sec_roe = latest_h.roe if (latest_h and sec_bundle) else None
-    sec_roa = latest_h.roa if (latest_h and sec_bundle) else None
+    # --- Ratios (SEC first, strictly consistent; preserve live ratios if quoteSummary empty) ---
+    sec_ok = bool(sec_bundle and not sec_bundle.get("partial_only"))
+    sec_roe = latest_h.roe if (latest_h and sec_ok) else None
+    sec_roa = latest_h.roa if (latest_h and sec_ok) else None
     yh_roa = _pct(info.get("returnOnAssets"))
     if sec_roa is not None and yh_roa is not None and abs(sec_roa - yh_roa) >= 4.0:
         discrepancies.append(f"ROA 口徑差異：SEC 平均總資產 ROA ({sec_roa:.1f}%) vs Yahoo ROA ({yh_roa:.1f}%，Yahoo 採 EBIT 口徑)")
 
-    # D/E strictly in ratio (x): e.g., 0.84x (NEVER %!)
-    de_sec = latest_h.debt_to_equity if (latest_h and sec_bundle) else None
+    de_sec = latest_h.debt_to_equity if (latest_h and latest_h.debt_to_equity is not None) else None
     de_yh_raw = _safe_float(info.get("debtToEquity"))
-    # yfinance reports debtToEquity in % (e.g. 84.286 means 0.84286x)
     de_yh = round(de_yh_raw / 100.0, 4) if de_yh_raw is not None else None
-    debt_to_equity = de_sec if de_sec is not None else de_yh
+    debt_to_equity = de_sec if de_sec is not None else (de_yh if de_yh is not None else (prev_live.debt_to_equity if prev_live else None))
 
-    current_ratio = (latest_h.current_ratio if (latest_h and sec_bundle and latest_h.current_ratio is not None) else None)
+    current_ratio = latest_h.current_ratio if (latest_h and latest_h.current_ratio is not None) else None
     if current_ratio is None:
         cr_yh = _safe_float(info.get("currentRatio"))
-        current_ratio = round(cr_yh, 2) if cr_yh is not None else None
+        current_ratio = round(cr_yh, 2) if cr_yh is not None else (prev_live.current_ratio if prev_live else None)
 
-    gross_margin = (latest_h.gross_margin if (latest_h and sec_bundle and latest_h.gross_margin is not None) else _pct(info.get("grossMargins")))
-    operating_margin = (latest_h.operating_margin if (latest_h and sec_bundle and latest_h.operating_margin is not None) else _pct(info.get("operatingMargins")))
-    net_margin = (latest_h.net_margin if (latest_h and sec_bundle and latest_h.net_margin is not None) else _pct(info.get("profitMargins")))
-    roe = sec_roe if sec_roe is not None else _pct(info.get("returnOnEquity"))
-    roa = sec_roa if sec_roa is not None else yh_roa
+    gross_margin = (latest_h.gross_margin if (latest_h and latest_h.gross_margin is not None) else _pct(info.get("grossMargins")))
+    operating_margin = (latest_h.operating_margin if (latest_h and latest_h.operating_margin is not None) else _pct(info.get("operatingMargins")))
+    net_margin = (latest_h.net_margin if (latest_h and latest_h.net_margin is not None) else _pct(info.get("profitMargins")))
+    roe = sec_roe if sec_roe is not None else (latest_h.roe if (latest_h and latest_h.roe is not None) else _pct(info.get("returnOnEquity")))
+    roa = sec_roa if sec_roa is not None else (latest_h.roa if (latest_h and latest_h.roa is not None) else yh_roa)
 
-    # --- 3.7 PEG Ratio (Historical vs Forward vs Vendor — NEVER mixed!) ---
+    # --- P/E, Forward P/E, PEG ---
+    eps_ttm = _safe_float(info.get("trailingEps")) or (latest_h.eps if latest_h else None) or (prev_live.eps_ttm if prev_live else None)
     pe = _safe_float(info.get("trailingPE"))
-    fpe = _safe_float(info.get("forwardPE"))
-    eps_ttm = _safe_float(info.get("trailingEps"))
     if pe is None and eps_ttm and eps_ttm > 0:
         pe = price / eps_ttm
+    fpe = _safe_float(info.get("forwardPE"))
+    if fpe is None and analyst_rev and analyst_rev.forward_eps and analyst_rev.forward_eps > 0:
+        fpe = price / analyst_rev.forward_eps
+    elif fpe is None and prev_live:
+        fpe = prev_live.forward_pe
+
     vendor_peg = _safe_float(info.get("pegRatio") or info.get("trailingPegRatio"))
     hist_peg = round(pe / eps_detail.cagr_3y, 2) if (pe and pe > 0 and eps_detail.cagr_3y and eps_detail.cagr_3y > 1.0) else None
-    # Forward PEG: Forward P/E / Forward EPS growth (use +1y if 0y is distorted or average 0y/+1y when both positive)
     fwd_g_for_peg = None
     fwd_basis = "Forward P/E ÷ Forward EPS Growth (Current FY 0y)"
     if analyst_rev:
@@ -696,7 +947,7 @@ def fetch_stock_from_yahoo(ticker: str) -> StockMetrics:
         forward_basis=fwd_basis,
     )
 
-    # --- Shareholder Return Metrics (Dividends + Net Share Buybacks!) ---
+    # --- Shareholder Return ---
     div_rate = _safe_float(info.get("dividendRate"))
     div_raw = _safe_float(info.get("dividendYield"))
     dividend_yield: Optional[float] = None
@@ -706,6 +957,8 @@ def fetch_stock_from_yahoo(ticker: str) -> StockMetrics:
         dividend_yield = round(div_raw if div_raw > 0.25 else div_raw * 100.0, 2)
     elif latest_h and latest_h.dividends_paid and market_cap and market_cap > 0:
         dividend_yield = round((latest_h.dividends_paid / market_cap) * 100.0, 2)
+    elif prev_live:
+        dividend_yield = prev_live.dividend_yield
 
     payout_ratio = _pct(info.get("payoutRatio"))
     if payout_ratio is None and latest_h and latest_h.dividends_paid and latest_h.net_income and latest_h.net_income > 0:
@@ -724,10 +977,7 @@ def fetch_stock_from_yahoo(ticker: str) -> StockMetrics:
     if latest_h and prev_h and latest_h.shares_diluted and prev_h.shares_diluted and prev_h.shares_diluted > 0:
         share_dilution_1y = round((latest_h.shares_diluted / prev_h.shares_diluted - 1.0) * 100.0, 2)
 
-    total_sh_yield = None
-    if dividend_yield is not None or net_buyback_yield is not None:
-        total_sh_yield = round((dividend_yield or 0.0) + (net_buyback_yield or 0.0), 2)
-
+    total_sh_yield = round((dividend_yield or 0.0) + (net_buyback_yield or 0.0), 2) if (dividend_yield is not None or net_buyback_yield is not None) else None
     shareholder_detail = ShareholderReturnMetrics(
         dividend_yield=dividend_yield,
         dividend_growth_1y=div_growth_1y,
@@ -743,14 +993,17 @@ def fetch_stock_from_yahoo(ticker: str) -> StockMetrics:
     total_cash_usd = latest_h.cash_and_equivalents if (latest_h and latest_h.cash_and_equivalents is not None) else (_safe_float(info.get("totalCash")) * fx_rate if _safe_float(info.get("totalCash")) is not None else None)
     diluted_shares = latest_h.shares_diluted if (latest_h and latest_h.shares_diluted and not is_adr) else shares_out
 
+    w52h = _safe_float(info.get("fiftyTwoWeekHigh")) or _safe_float(fast_info.get("yearHigh") or fast_info.get("year_high")) or hist_52h
+    w52l = _safe_float(info.get("fiftyTwoWeekLow")) or _safe_float(fast_info.get("yearLow") or fast_info.get("year_low")) or hist_52l
+
     seed_ref = SEED_STOCKS.get(symbol)
     stock = StockMetrics(
         ticker=symbol,
-        name=str(info.get("shortName") or info.get("longName") or (seed_ref.name if seed_ref else symbol)),
+        name=str(info.get("shortName") or info.get("longName") or (prev_live.name if prev_live else None) or (seed_ref.name if seed_ref else symbol)),
         zh_name=ZH_NAME_MAP.get(symbol) or (seed_ref.zh_name if seed_ref else None),
         sector=gics_sec,
         gics_sector=gics_sec,
-        industry=str(info.get("industry") or (seed_ref.industry if seed_ref else "Equity")),
+        industry=str(info.get("industry") or (prev_live.industry if prev_live else None) or (seed_ref.industry if seed_ref else "Equity")),
         price=round(price, 2),
         change_pct=change_pct,
         market_cap=market_cap,
@@ -758,13 +1011,19 @@ def fetch_stock_from_yahoo(ticker: str) -> StockMetrics:
         financial_currency=fin_ccy,
         fx_rate_to_usd=round(fx_rate, 6),
         is_adr=is_adr,
+        is_multi_class=is_multi_class,
+        is_seed_template=False,
+        trade_date=trade_date,
         market_data_timestamp=market_ts,
+        market_data_delayed_note="Yahoo Finance 市場報價（約延遲 15 分鐘／休市採最後收盤）",
+        market_cap_detail=mcap_detail,
+        diagnostics_log=diag_log,
         pe_ratio=round(pe, 2) if pe is not None else None,
         forward_pe=round(fpe, 2) if fpe is not None else None,
         peg_ratio=fwd_peg if fwd_peg is not None else (hist_peg if hist_peg is not None else peg_detail.vendor_peg),
-        pb_ratio=round(_safe_float(info.get("priceToBook")), 2) if _safe_float(info.get("priceToBook")) is not None else None,
-        ps_ratio=round(_safe_float(info.get("priceToSalesTrailing12Months")), 2) if _safe_float(info.get("priceToSalesTrailing12Months")) is not None else None,
-        ev_ebitda=round(_safe_float(info.get("enterpriseToEbitda")), 2) if _safe_float(info.get("enterpriseToEbitda")) is not None else None,
+        pb_ratio=round(_safe_float(info.get("priceToBook")), 2) if _safe_float(info.get("priceToBook")) is not None else (prev_live.pb_ratio if prev_live else None),
+        ps_ratio=round(_safe_float(info.get("priceToSalesTrailing12Months")), 2) if _safe_float(info.get("priceToSalesTrailing12Months")) is not None else (prev_live.ps_ratio if prev_live else None),
+        ev_ebitda=round(_safe_float(info.get("enterpriseToEbitda")), 2) if _safe_float(info.get("enterpriseToEbitda")) is not None else (prev_live.ev_ebitda if prev_live else None),
         roe=roe,
         roa=roa,
         roic=roic_detail.latest_fy if roic_detail else None,
@@ -779,17 +1038,17 @@ def fetch_stock_from_yahoo(ticker: str) -> StockMetrics:
         free_cash_flow=cf_detail.annual_fcf,
         dividend_yield=dividend_yield,
         payout_ratio=payout_ratio,
-        eps_ttm=round(eps_ttm, 2) if eps_ttm is not None else (latest_h.eps if latest_h else None),
-        book_value_per_share=round(_safe_float(info.get("bookValue")), 2) if _safe_float(info.get("bookValue")) is not None else None,
+        eps_ttm=round(eps_ttm, 2) if eps_ttm is not None else None,
+        book_value_per_share=round(_safe_float(info.get("bookValue")), 2) if _safe_float(info.get("bookValue")) is not None else (prev_live.book_value_per_share if prev_live else None),
         shares_outstanding=shares_out,
         diluted_shares=diluted_shares,
         total_debt=round(total_debt_usd, 2) if total_debt_usd is not None else None,
         total_cash=round(total_cash_usd, 2) if total_cash_usd is not None else None,
-        week_52_high=round(_safe_float(info.get("fiftyTwoWeekHigh")), 2) if _safe_float(info.get("fiftyTwoWeekHigh")) is not None else None,
-        week_52_low=round(_safe_float(info.get("fiftyTwoWeekLow")), 2) if _safe_float(info.get("fiftyTwoWeekLow")) is not None else None,
+        week_52_high=round(w52h, 2) if w52h is not None else None,
+        week_52_low=round(w52l, 2) if w52l is not None else None,
         beta=beta_val,
-        description=str(info.get("longBusinessSummary") or (seed_ref.description if seed_ref else ""))[:560],
-        ir_url=IR_URL_MAP.get(symbol) or (str(info.get("irWebsite")) if info.get("irWebsite") else (str(info.get("website")) if info.get("website") else None)),
+        description=str(info.get("longBusinessSummary") or (prev_live.description if prev_live else None) or (seed_ref.description if seed_ref else ""))[:560],
+        ir_url=IR_URL_MAP.get(symbol) or (str(info.get("irWebsite")) if info.get("irWebsite") else (str(info.get("website")) if info.get("website") else (prev_live.ir_url if prev_live else None))),
         historical=historical,
         quarterly=quarterly,
         revenue_growth_detail=rev_detail,
@@ -806,11 +1065,35 @@ def fetch_stock_from_yahoo(ticker: str) -> StockMetrics:
 
     if stock.quality is None:
         stock.quality = fallback_quality_diagnostics(stock, wacc_pct=est_wacc)
+        if sec_bundle and sec_bundle.get("cik"):
+            stock.quality.sec_cik = sec_bundle["cik"]
 
-    stock.data_quality = _build_data_quality(stock, sec_url, yahoo_url, discrepancies)
+    stock.data_quality = _build_data_quality(stock, sec_url, yahoo_url, discrepancies, consensus_fail_type=consensus_fail_type)
     save_stock_cache(stock, is_live=True)
-    record_update_log(symbol, ok=True, error=None)
+    _bump_data_version()
+    record_update_log(symbol, ok=True, error=("；".join(d["detail"] for d in diag_log if d.get("detail"))[:220] if diag_log else None))
     return stock
+
+
+def _mark_seed_template(raw: StockMetrics) -> StockMetrics:
+    s = raw.model_copy(deep=True)
+    s.gics_sector = normalize_gics_sector(s.sector)
+    s.sector = s.gics_sector
+    s.is_seed_template = True
+    s.is_multi_class = s.ticker in MULTI_CLASS_ISSUERS
+    s.data_source = "樣板預載（待同步）"
+    s.market_cap_detail = MarketCapDetail(
+        value=s.market_cap,
+        method="seed_template",
+        label="樣板預載（待同步）",
+        source="預載基準樣板 (FY2024)",
+        currency=s.trading_currency,
+        unit=s.trading_currency,
+        status="recheck",
+        stale=True,
+        note="預載 FY2024 樣板市值僅供畫面預覽，不可當作當期核實市值通過硬性初篩；請點同步取得真實或推算市值",
+    )
+    return s
 
 
 def _is_fresh(updated_at: Optional[str]) -> bool:
@@ -829,7 +1112,6 @@ def get_stock(ticker: str, refresh: bool = False) -> StockMetrics:
 
     if not refresh and cached and cached["is_live"] and _is_fresh(cached["updated_at"]):
         s = cached["stock"]
-        # Ensure GICS sector normalized even on legacy cached rows
         s.gics_sector = normalize_gics_sector(s.gics_sector or s.sector)
         s.sector = s.gics_sector
         return s
@@ -839,7 +1121,6 @@ def get_stock(ticker: str, refresh: bool = False) -> StockMetrics:
             return fetch_stock_from_yahoo(symbol)
         except Exception as exc:
             record_update_log(symbol, ok=False, error=str(exc))
-            # Never overwrite verified cached data on fetch failure!
             if cached:
                 s = cached["stock"]
                 s.gics_sector = normalize_gics_sector(s.gics_sector or s.sector)
@@ -848,10 +1129,7 @@ def get_stock(ticker: str, refresh: bool = False) -> StockMetrics:
                     s.data_quality.last_error = str(exc)
                 return s
             if symbol in SEED_STOCKS:
-                s = SEED_STOCKS[symbol].model_copy(deep=True)
-                s.gics_sector = normalize_gics_sector(s.sector)
-                s.sector = s.gics_sector
-                return s
+                return _mark_seed_template(SEED_STOCKS[symbol])
             raise ValueError(f"無法取得 {symbol} 的資料：{exc}") from exc
 
     if cached:
@@ -860,20 +1138,13 @@ def get_stock(ticker: str, refresh: bool = False) -> StockMetrics:
         s.sector = s.gics_sector
         return s
 
-    s = SEED_STOCKS[symbol].model_copy(deep=True)
-    s.gics_sector = normalize_gics_sector(s.sector)
-    s.sector = s.gics_sector
-    return s
+    return _mark_seed_template(SEED_STOCKS[symbol])
 
 
 def get_universe() -> List[StockMetrics]:
-    """Return all stocks in the research universe: cached live stocks merged over baseline tickers."""
     merged: Dict[str, StockMetrics] = {}
     for sym, s in SEED_STOCKS.items():
-        sc = s.model_copy(deep=True)
-        sc.gics_sector = normalize_gics_sector(sc.sector)
-        sc.sector = sc.gics_sector
-        merged[sym] = sc
+        merged[sym] = _mark_seed_template(s)
     cached = load_all_cached_stocks()
     for sym, stock in cached.items():
         stock.gics_sector = normalize_gics_sector(stock.gics_sector or stock.sector)
@@ -885,7 +1156,7 @@ def get_universe() -> List[StockMetrics]:
 def refresh_universe(
     tickers: Optional[List[str]] = None,
     only_missing: bool = False,
-    max_workers: int = 3,
+    max_workers: int = 2,
 ) -> Tuple[List[str], List[Dict[str, str]]]:
     if tickers:
         targets = [_normalize_symbol(t) for t in tickers if t.strip()]
@@ -895,25 +1166,50 @@ def refresh_universe(
             targets = [
                 s.ticker
                 for s in universe
-                if not (s.quality and s.quality.sec_verified)
+                if s.is_seed_template
+                or s.market_cap is None
+                or (s.market_cap_detail and s.market_cap_detail.stale)
+                or s.analyst_revisions is None
+                or (s.analyst_revisions and s.analyst_revisions.stale)
+                or not (s.quality and s.quality.sec_verified)
                 or (s.data_quality is None)
                 or (s.data_quality.completeness_pct < 85.0)
             ]
         else:
             targets = [s.ticker for s in universe]
 
+    with _SYNC_LOCK:
+        _SYNC_STATE["in_progress"] = True
+        _SYNC_STATE["completed"] = 0
+        _SYNC_STATE["total"] = len(targets)
+
     succeeded: List[str] = []
     failed: List[Dict[str, str]] = []
 
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        futures = {pool.submit(fetch_stock_from_yahoo, sym): sym for sym in targets}
-        for fut in as_completed(futures):
-            sym = futures[fut]
-            try:
-                fut.result()
-                succeeded.append(sym)
-            except Exception as exc:
-                record_update_log(sym, ok=False, error=str(exc))
-                failed.append({"ticker": sym, "error": str(exc)})
+    def _run_one(sym: str) -> str:
+        # Gentle spacing to reduce Yahoo 429 bursts on cloud datacenter IPs
+        time.sleep(random.uniform(0.15, 0.35))
+        fetch_stock_from_yahoo(sym)
+        return sym
+
+    try:
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futures = {pool.submit(_run_one, sym): sym for sym in targets}
+            for fut in as_completed(futures):
+                sym = futures[fut]
+                try:
+                    fut.result()
+                    succeeded.append(sym)
+                except Exception as exc:
+                    record_update_log(sym, ok=False, error=str(exc))
+                    failed.append({"ticker": sym, "error": str(exc)})
+                finally:
+                    with _SYNC_LOCK:
+                        _SYNC_STATE["completed"] += 1
+    finally:
+        with _SYNC_LOCK:
+            _SYNC_STATE["in_progress"] = False
+            _SYNC_STATE["last_completed_at"] = datetime.now(timezone.utc).isoformat()
+            _SYNC_STATE["data_version"] = int(_SYNC_STATE.get("data_version", 1)) + 1
 
     return sorted(succeeded), failed

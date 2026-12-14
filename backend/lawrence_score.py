@@ -13,7 +13,6 @@ from .models import (
 
 LAWRENCE_VERSION = "Lawrence-Biweekly-v1.0"
 
-# Centralized threshold & weight configuration for full auditability and versioning
 LAWRENCE_CONFIG: Dict[str, Any] = {
     "version": LAWRENCE_VERSION,
     "hard_filters": {
@@ -120,17 +119,29 @@ def compute_lawrence_score(
     pg = stock.peg_detail
     ar = stock.analyst_revisions
 
-    mc = stock.market_cap
+    # Preloaded FY2024 seed template or stale/unverified seed market cap MUST NOT pass hard screening!
+    mc_det = stock.market_cap_detail
+    mc_is_seed = bool(stock.is_seed_template or (mc_det and mc_det.method == "seed_template"))
+    mc_is_stale = bool(mc_det and mc_det.stale)
+    mc_val_for_filter = None if (mc_is_seed or mc_is_stale) else stock.market_cap
+    mc_missing_note = None
+    if mc_is_seed:
+        mc_missing_note = "預載樣板市值（不可當作當期核實市值，請先同步）"
+    elif mc_is_stale:
+        mc_missing_note = f"僅有過期舊值 (${stock.market_cap/1e9:.2f}B，待覆核，不可直接通過初篩)" if stock.market_cap else "資料不足"
+    elif mc_det and mc_det.failure_reason and stock.market_cap is None:
+        mc_missing_note = mc_det.failure_reason
+
     rev_1y = rg.annual_1y if rg else None
     rev_3y = rg.cagr_3y if rg else None
     rev_5y = rg.cagr_5y if rg else None
-    fwd_rev = rg.forward_growth if (rg and rg.forward_growth is not None) else (ar.forward_revenue_growth if ar else None)
+    fwd_rev = rg.forward_growth if (rg and rg.forward_growth is not None) else (ar.forward_revenue_growth if (ar and not ar.stale) else None)
 
     eps_1y = eg.annual_1y if eg else None
     eps_3y = eg.cagr_3y if eg else None
-    fwd_eps = eg.forward_growth if (eg and eg.forward_growth is not None) else (ar.forward_eps_growth if ar else None)
+    fwd_eps = eg.forward_growth if (eg and eg.forward_growth is not None) else (ar.forward_eps_growth if (ar and not ar.stale) else None)
 
-    fcf_ann = cf.annual_fcf if cf else stock.free_cash_flow
+    fcf_ann = cf.annual_fcf if cf else (None if stock.is_seed_template else stock.free_cash_flow)
     roic_3y = rc.avg_3y if rc else (stock.quality.roic_3y_avg if stock.quality else None)
 
     peg_val = (
@@ -139,29 +150,31 @@ def compute_lawrence_score(
     )
 
     # ==============================================================
-    # STAGE 1: Hard Initial Screening (8 Mandatory Rules + PEG Ref)
+    # STAGE 1: Hard Initial Screening (8 Mandatory Rules, strict '>' comparisons preserved!)
     # ==============================================================
+    mc_label_suffix = "（推算）" if (mc_det and mc_det.method == "derived") else ""
     rules: List[LawrenceScreeningRule] = [
         _eval_rule(
             "market_cap", "總市值 (Market Cap)", "> US$5B",
-            mc, f"${mc/1e9:.1f}B" if mc is not None else "",
-            bool(mc is not None and mc > 5e9),
-            f"市值 ${mc/1e9:.1f}B 低於 US$5B 流動性門檻" if mc is not None else "",
+            mc_val_for_filter, f"${mc_val_for_filter/1e9:.2f}B{mc_label_suffix}" if mc_val_for_filter is not None else "",
+            bool(mc_val_for_filter is not None and mc_val_for_filter > 5_000_000_000.0),
+            f"市值 ${mc_val_for_filter/1e9:.2f}B 未大於 US$5B 門檻" if mc_val_for_filter is not None else "",
+            missing_note=mc_missing_note,
         ),
         _eval_rule(
-            "rev_1y", "年度營收增長 (1Y)", "> 15%",
+            "revenue_1y", "年度營收增長 (1Y)", "> 15%",
             rev_1y, f"{rev_1y:+.2f}%" if rev_1y is not None else "",
             bool(rev_1y is not None and rev_1y > 15.0),
             f"1Y 營收增長 {rev_1y:+.2f}% ≤ 15%" if rev_1y is not None else "",
         ),
         _eval_rule(
-            "rev_3y", "營收 3 年 CAGR", "> 10%",
+            "revenue_cagr_3y", "營收 3 年 CAGR", "> 10%",
             rev_3y, f"{rev_3y:+.2f}%" if rev_3y is not None else "",
             bool(rev_3y is not None and rev_3y > 10.0),
             f"3Y 營收 CAGR {rev_3y:+.2f}% ≤ 10%" if rev_3y is not None else "",
         ),
         _eval_rule(
-            "rev_5y", "營收 5 年 CAGR", "> 5%",
+            "revenue_cagr_5y", "營收 5 年 CAGR", "> 5%",
             rev_5y, f"{rev_5y:+.2f}%" if rev_5y is not None else "",
             bool(rev_5y is not None and rev_5y > 5.0),
             f"5Y 營收 CAGR {rev_5y:+.2f}% ≤ 5%" if rev_5y is not None else "",
@@ -174,17 +187,17 @@ def compute_lawrence_score(
             missing_note=eg.annual_1y_note if (eg and eg.annual_1y_note) else None,
         ),
         _eval_rule(
-            "eps_3y", "GAAP Diluted EPS 3 年 CAGR", "> 10%",
+            "eps_cagr_3y", "GAAP Diluted EPS 3 年 CAGR", "> 10%",
             eps_3y, f"{eps_3y:+.2f}%" if eps_3y is not None else "",
             bool(eps_3y is not None and eps_3y > 10.0),
             f"3Y EPS CAGR {eps_3y:+.2f}% ≤ 10%" if eps_3y is not None else "",
             missing_note=eg.cagr_3y_note if (eg and eg.cagr_3y_note) else None,
         ),
         _eval_rule(
-            "fcf_pos", "年度自由現金流 (OCF − CapEx)", "> 0",
+            "fcf_annual", "年度自由現金流 (OCF − CapEx)", "> 0",
             fcf_ann, f"${fcf_ann/1e9:.2f}B" if fcf_ann is not None else "",
-            bool(fcf_ann is not None and fcf_ann > 0),
-            f"年度 FCF 為負 (${fcf_ann/1e9:.2f}B)" if fcf_ann is not None else "",
+            bool(fcf_ann is not None and fcf_ann > 0.0),
+            f"年度 FCF ≤ 0 (${fcf_ann/1e9:.2f}B)" if fcf_ann is not None else "",
         ),
         _eval_rule(
             "roic_3y", "ROIC 3 年平均", "> 10%",
@@ -205,11 +218,16 @@ def compute_lawrence_score(
     passed_c = sum(1 for r in rules if r.status == "passed")
     failed_c = sum(1 for r in rules if r.status == "failed")
     insuff_c = sum(1 for r in rules if r.status == "insufficient")
-    eligible = passed_c == len(rules)
+    eligible = passed_c == len(rules) and failed_c == 0 and insuff_c == 0
+
+    pending_missing = [{"field": r.key, "label": r.label, "reason": r.reason} for r in rules if r.status == "insufficient"]
+    failed_labels = [f"{r.label} ({r.formatted_value})" for r in rules if r.status == "failed"]
 
     if eligible:
         bucket = "正式合資格"
-    elif insuff_c >= 3 or (insuff_c > 0 and failed_c == 0):
+    elif passed_c == 7 and failed_c == 0 and insuff_c == 1:
+        bucket = "待補 1 項"
+    elif insuff_c > 0 and failed_c == 0:
         bucket = "資料不足"
     elif passed_c >= 6 and failed_c <= 2:
         bucket = "候選觀察名單"
@@ -217,7 +235,7 @@ def compute_lawrence_score(
         bucket = "未通過初篩"
 
     # ==============================================================
-    # STAGE 2: 100-Point Scoring Model
+    # STAGE 2: 100-Point Scoring Model (preserving exact weights & unrated visibility!)
     # ==============================================================
     def sub(key: str, label: str, max_p: float, val: Optional[Any], fmt: str, earned: Optional[float], rule_txt: str, note: str = "") -> LawrenceSubScore:
         missing = earned is None
@@ -229,11 +247,18 @@ def compute_lawrence_score(
             actual_value=val,
             formatted_value="資料不足" if val is None else fmt,
             threshold_rule=rule_txt,
-            note=note if note else ("資料不足，此項不自動給分亦不假設為 0" if missing else ""),
+            note=note if note else ("資料不足，此項不計入已覆蓋權重，絕不補 0" if missing else ""),
             missing=missing,
         )
 
-    # --- A. Growth (25 pts) ---
+    def make_dim(key: str, label: str, max_p: float, items: List[LawrenceSubScore]) -> LawrenceDimensionScore:
+        avail = round(sum(i.max_points for i in items if not i.missing), 1)
+        if avail <= 0:
+            return LawrenceDimensionScore(key=key, label=label, max_points=max_p, earned_points=None, available_points=0.0, unrated=True, items=items)
+        earned = round(sum(i.earned_points for i in items if i.earned_points is not None), 2)
+        return LawrenceDimensionScore(key=key, label=label, max_points=max_p, earned_points=earned, available_points=avail, unrated=False, items=items)
+
+    # A. Growth (25 pts)
     growth_items = [
         sub("rev_1y", "Revenue Growth 1Y", 4.0, rev_1y, f"{rev_1y:+.2f}%" if rev_1y is not None else "", _pts_linear(rev_1y, 5.0, 30.0, 4.0), "5%→0分，30%→4分"),
         sub("rev_3y", "Revenue CAGR 3Y", 4.0, rev_3y, f"{rev_3y:+.2f}%" if rev_3y is not None else "", _pts_linear(rev_3y, 4.0, 25.0, 4.0), "4%→0分，25%→4分"),
@@ -243,28 +268,18 @@ def compute_lawrence_score(
         sub("fwd_rev", "Forward Revenue Growth", 4.0, fwd_rev, f"{fwd_rev:+.2f}%" if fwd_rev is not None else "", _pts_linear(fwd_rev, 3.0, 25.0, 4.0), "3%→0分，25%→4分"),
         sub("fwd_eps", "Forward EPS Growth", 4.0, fwd_eps, f"{fwd_eps:+.2f}%" if fwd_eps is not None else "", _pts_linear(fwd_eps, 3.0, 28.0, 4.0), "3%→0分，28%→4分"),
     ]
-    dim_growth = LawrenceDimensionScore(
-        key="growth",
-        label="A. Growth 成長能力",
-        max_points=25.0,
-        earned_points=round(sum(i.earned_points for i in growth_items if i.earned_points is not None), 2),
-        items=growth_items,
-    )
+    dim_growth = make_dim("growth", "A. Growth 成長能力", 25.0, growth_items)
 
-    # --- B. Quality (25 pts) ---
-    # 1. Positive FCF (4 pts)
+    # B. Quality (25 pts)
     fcf_margin = cf.fcf_margin if cf else None
     if fcf_ann is None:
         fcf_pts = None
     elif fcf_ann <= 0:
         fcf_pts = 0.0
     else:
-        fcf_pts = round(2.2 + ((_pts_linear(fcf_margin, 0.0, 25.0, 1.8) or 0.9)), 2)
+        fcf_pts = round(2.2 + (_pts_linear(fcf_margin, 0.0, 25.0, 1.8) or 0.9), 2)
 
-    # 2. ROIC 3Y Avg (6 pts)
     roic_pts = _pts_linear(roic_3y, 6.0, 28.0, 6.0)
-
-    # 3. Margin Trend (6 pts): compare latest FY vs 2-3 years prior Operating Margin & Gross Margin
     hist = stock.historical or []
     margin_pts: Optional[float] = None
     margin_fmt = "資料不足"
@@ -273,21 +288,16 @@ def compute_lawrence_score(
         gm_curr, gm_prev = hist[-1].gross_margin, hist[-3].gross_margin
         parts = []
         if om_curr is not None and om_prev is not None:
-            om_delta = om_curr - om_prev
-            parts.append((_pts_linear(om_delta, -4.0, 4.0, 3.5) or 0.0))
+            parts.append(_pts_linear(om_curr - om_prev, -4.0, 4.0, 3.5) or 0.0)
         if gm_curr is not None and gm_prev is not None:
-            gm_delta = gm_curr - gm_prev
-            parts.append((_pts_linear(gm_delta, -3.0, 3.0, 2.5) or 0.0))
+            parts.append(_pts_linear(gm_curr - gm_prev, -3.0, 3.0, 2.5) or 0.0)
         if parts:
             margin_pts = round(sum(parts), 2)
             margin_fmt = f"營益率 {om_prev or 0:.1f}%→{om_curr or 0:.1f}%" if (om_curr is not None and om_prev is not None) else f"毛利率 {gm_prev or 0:.1f}%→{gm_curr or 0:.1f}%"
 
-    # 4. FCF Trend (4 pts)
     fcf_trend_lbl = cf.fcf_3y_trend if cf else None
-    fcf_trend_map = {"持續成長": 4.0, "穩健為正": 3.0, "波動轉正": 2.0, "轉弱或為負": 0.5}
-    fcf_trend_pts = fcf_trend_map.get(fcf_trend_lbl) if fcf_trend_lbl else None
+    fcf_trend_pts = {"持續成長": 4.0, "穩健為正": 3.0, "波動轉正": 2.0, "轉弱或為負": 0.5}.get(fcf_trend_lbl) if fcf_trend_lbl else None
 
-    # 5. Balance Sheet Quality (5 pts): D/E + Current Ratio + F-Score
     bs_parts: List[float] = []
     bs_weights: List[float] = []
     if stock.debt_to_equity is not None:
@@ -309,17 +319,10 @@ def compute_lawrence_score(
         sub("fcf_trend", "FCF Trend (3Y 現金流趨勢)", 4.0, fcf_trend_lbl, fcf_trend_lbl or "", fcf_trend_pts, "持續成長 4 分 / 穩健為正 3 分 / 波動 2 分 / 轉弱 0.5 分"),
         sub("bs_quality", "Balance Sheet Quality", 5.0, bs_pts, bs_fmt, bs_pts, "綜合 D/E 倍數、流動比率與 Piotroski F-Score"),
     ]
-    dim_quality = LawrenceDimensionScore(
-        key="quality",
-        label="B. Quality 財務品質",
-        max_points=25.0,
-        earned_points=round(sum(i.earned_points for i in quality_items if i.earned_points is not None), 2),
-        items=quality_items,
-    )
+    dim_quality = make_dim("quality", "B. Quality 財務品質", 25.0, quality_items)
 
-    # --- C. Valuation (20 pts: PEG 5 + Relative & Intrinsic 15) ---
+    # C. Valuation (20 pts)
     peg_pts = 0.0 if (peg_val is not None and peg_val <= 0) else _pts_linear(peg_val, 3.2, 0.8, 5.0)
-
     med_fpe = (sector_medians or {}).get("forward_pe")
     med_ev = (sector_medians or {}).get("ev_ebitda")
     rel_scores: List[tuple] = []
@@ -327,26 +330,21 @@ def compute_lawrence_score(
 
     if stock.forward_pe and stock.forward_pe > 0:
         if med_fpe and med_fpe > 0:
-            rel_ratio = stock.forward_pe / med_fpe
-            rel_scores.append((_pts_linear(rel_ratio, 1.6, 0.7, 1.0) or 0.0, 0.30))
+            rel_scores.append((_pts_linear(stock.forward_pe / med_fpe, 1.6, 0.7, 1.0) or 0.0, 0.30))
             rel_notes.append(f"Fwd P/E {stock.forward_pe:.1f}x vs 產業中位 {med_fpe:.1f}x")
         else:
             rel_scores.append((_pts_linear(stock.forward_pe, 42.0, 12.0, 1.0) or 0.0, 0.30))
             rel_notes.append(f"Fwd P/E {stock.forward_pe:.1f}x")
-
     if stock.ev_ebitda and stock.ev_ebitda > 0:
         if med_ev and med_ev > 0:
-            ev_ratio = stock.ev_ebitda / med_ev
-            rel_scores.append((_pts_linear(ev_ratio, 1.6, 0.7, 1.0) or 0.0, 0.20))
+            rel_scores.append((_pts_linear(stock.ev_ebitda / med_ev, 1.6, 0.7, 1.0) or 0.0, 0.20))
             rel_notes.append(f"EV/EBITDA {stock.ev_ebitda:.1f}x vs 中位 {med_ev:.1f}x")
         else:
             rel_scores.append((_pts_linear(stock.ev_ebitda, 30.0, 8.0, 1.0) or 0.0, 0.20))
-
     fcf_y = cf.fcf_yield if cf else stock.fcf_yield
     if fcf_y is not None:
         rel_scores.append((_pts_linear(fcf_y, 0.5, 5.5, 1.0) or 0.0, 0.25))
         rel_notes.append(f"FCF Yield {fcf_y:.2f}%")
-
     if valuation.upside_pct is not None:
         rel_scores.append((_pts_linear(valuation.upside_pct, -30.0, 30.0, 1.0) or 0.0, 0.25))
         rel_notes.append(f"估值空間 {valuation.upside_pct:+.1f}%")
@@ -356,28 +354,21 @@ def compute_lawrence_score(
         sub("peg", "PEG Ratio", 5.0, peg_val, f"{peg_val:.2f}" if peg_val is not None else "", peg_pts, "≤0.8 滿分 5 分，1.5 約 3.5 分，≥3.2 為 0 分"),
         sub("rel_val", "歷史及同業相對估值 + DCF", 15.0, rel_pts, " · ".join(rel_notes[:2]) if rel_notes else "資料不足", rel_pts, "綜合 Forward P/E vs 同業中位數、EV/EBITDA、FCF Yield 與 DCF 合理價空間", note="；".join(rel_notes)),
     ]
-    dim_val = LawrenceDimensionScore(
-        key="valuation",
-        label="C. Valuation 估值合理度",
-        max_points=20.0,
-        earned_points=round(sum(i.earned_points for i in val_items if i.earned_points is not None), 2),
-        items=val_items,
-    )
+    dim_val = make_dim("valuation", "C. Valuation 估值合理度", 20.0, val_items)
 
-    # --- D. Earnings Revision & Catalyst (20 pts: Revision 10 + Catalyst 10) ---
+    # D. Earnings Revision & Catalyst (20 pts)
     win = revision_window if revision_window in ("30d", "60d", "90d") else "30d"
     rev_pct_val = None
-    if ar:
+    if ar and not ar.stale:
         rev_pct_val = {"30d": ar.rev_30d_pct, "60d": ar.rev_60d_pct, "90d": ar.rev_90d_pct}.get(win)
 
     rev_pts: Optional[float] = None
-    rev_note = ""
+    rev_note = ar.stale_note if (ar and ar.stale) else ""
     if rev_pct_val is not None:
         base_rev_pts = _pts_linear(rev_pct_val, -5.0, 8.0, 8.0) or 0.0
         breadth_pts = 1.0
         if ar and ar.up_30d is not None and ar.down_30d is not None and (ar.up_30d + ar.down_30d) > 0:
-            breadth_ratio = ar.up_30d / (ar.up_30d + ar.down_30d)
-            breadth_pts = round(breadth_ratio * 2.0, 2)
+            breadth_pts = round((ar.up_30d / (ar.up_30d + ar.down_30d)) * 2.0, 2)
             rev_note = f"近 30 日上調 {ar.up_30d} 位 / 下調 {ar.down_30d} 位（共 {ar.num_analysts or '—'} 位分析員）"
         rev_pts = round(min(10.0, base_rev_pts + breadth_pts), 2)
 
@@ -388,10 +379,10 @@ def compute_lawrence_score(
         "Business Catalysts（研究員評估）",
         10.0,
         cat_score,
-        f"{cat_score:.1f} / 10" if cat_score is not None else "",
+        f"{cat_score:.1f} / 10" if cat_score is not None else "未評",
         round(float(cat_score), 2) if cat_score is not None else None,
-        "建議門檻：8–10 強催化劑（新產品/大單/政策利多）、5–7 穩健擴張、0–4 缺乏催化劑",
-        note=cat_note if cat_note else "尚未人工評估（系統禁止虛構催化劑，請於研究面板填寫 0–10 分）",
+        "建議門檻：8–10 強催化劑、5–7 穩健擴張、0–4 缺乏催化劑",
+        note=cat_note if cat_note else "未評（系統禁止虛構催化劑，請於研究面板填寫 0–10 分）",
     )
     rev_items = [
         sub(
@@ -406,47 +397,31 @@ def compute_lawrence_score(
         ),
         cat_item,
     ]
-    dim_rev = LawrenceDimensionScore(
-        key="revision_catalyst",
-        label="D. Earnings Revision & Catalyst",
-        max_points=20.0,
-        earned_points=round(sum(i.earned_points for i in rev_items if i.earned_points is not None), 2),
-        items=rev_items,
-    )
+    dim_rev = make_dim("revision_catalyst", "D. Earnings Revision & Catalyst", 20.0, rev_items)
 
-    # --- E. Competitive Position (10 pts — Researcher Evaluated with Quantitative Evidence, NEVER hallucinated!) ---
+    # E. Competitive Position (10 pts — explicitly marked unrated when not manually evaluated!)
     moat_score = (research_note or {}).get("moat_score")
     moat_note = (research_note or {}).get("moat_note") or ""
-    evidence_hint = (
-        f"量化佐證參考：毛利率 {stock.gross_margin or '—'}%、3Y 平均 ROIC {roic_3y or '—'}%、"
-        f"ROIC−WACC 利差 {rc.roic_minus_wacc if (rc and rc.roic_minus_wacc is not None) else '—'}%"
-    )
+    evidence_hint = f"量化佐證參考：毛利率 {stock.gross_margin or '—'}%、3Y ROIC {roic_3y or '—'}%"
     moat_items = [
         sub(
             "competitive_moat",
             "Competitive Position / 護城河（研究員評估）",
             10.0,
             moat_score,
-            f"{moat_score:.1f} / 10" if moat_score is not None else "",
+            f"{moat_score:.1f} / 10" if moat_score is not None else "未評",
             round(float(moat_score), 2) if moat_score is not None else None,
-            "建議門檻：8–10 寬護城河/高轉換成本與定價權、5–7 具區域或細分優勢、0–4 高度商品化競爭",
-            note=moat_note if moat_note else f"尚未人工評估（系統不自行假設護城河）· {evidence_hint}",
+            "建議門檻：8–10 寬護城河/高定價權與轉換成本、5–7 細分優勢、0–4 商品化競爭",
+            note=moat_note if moat_note else f"未評（系統不自行假設護城河）· {evidence_hint}",
         ),
     ]
-    dim_moat = LawrenceDimensionScore(
-        key="competitive_position",
-        label="E. Competitive Position 競爭地位",
-        max_points=10.0,
-        earned_points=round(sum(i.earned_points for i in moat_items if i.earned_points is not None), 2),
-        items=moat_items,
-    )
+    dim_moat = make_dim("competitive_position", "E. Competitive Position 競爭地位", 10.0, moat_items)
 
     dims = [dim_growth, dim_quality, dim_val, dim_rev, dim_moat]
-    total_earned = round(sum(d.earned_points for d in dims), 1)
-    max_avail = round(
-        sum(item.max_points for d in dims for item in d.items if not item.missing),
-        1,
-    )
+    total_earned = round(sum(d.earned_points for d in dims if d.earned_points is not None), 1)
+    max_avail = round(sum(d.available_points for d in dims), 1)
+    covered_pct = round(max_avail, 1)
+    missing_pct = round(max(0.0, 100.0 - max_avail), 1)
     pct_score = (total_earned / max_avail * 100.0) if max_avail > 0 else 0.0
 
     return LawrenceScoreResult(
@@ -457,10 +432,14 @@ def compute_lawrence_score(
         failed_count=failed_c,
         insufficient_count=insuff_c,
         status_bucket=bucket,
+        pending_missing_fields=pending_missing,
+        failed_labels=failed_labels,
         screening_rules=rules,
         peg_reference=peg_ref,
         total_score=total_earned,
         max_available_score=max_avail,
+        covered_weight_pct=covered_pct,
+        missing_weight_pct=missing_pct,
         grade=_grade(pct_score) if max_avail >= 40 else "N/A",
         revision_window=win,
         dimensions=dims,

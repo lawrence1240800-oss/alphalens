@@ -4,19 +4,49 @@ from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field
 
 
+class MarketCapDetail(BaseModel):
+    value: Optional[float] = None
+    method: str = "insufficient"  # direct | derived | stale | seed_template | insufficient
+    label: str = "資料不足"
+    source: str = "資料不足"
+    currency: str = "USD"
+    unit: str = "USD"
+    price_used: Optional[float] = None
+    price_currency: Optional[str] = None
+    shares_used: Optional[float] = None
+    shares_unit: Optional[str] = None
+    shares_as_of_date: Optional[str] = None
+    shares_filing_date: Optional[str] = None
+    shares_form: Optional[str] = None
+    shares_tag: Optional[str] = None
+    quote_timestamp: Optional[str] = None
+    trade_date: Optional[str] = None
+    formula: Optional[str] = None
+    status: str = "insufficient"  # verified | recheck | discrepancy | failed | insufficient
+    stale: bool = False
+    failure_reason: Optional[str] = None
+    note: Optional[str] = None
+
+
 class FieldProvenance(BaseModel):
     field: str
     label: str
     value: Optional[Any] = None
+    last_valid_value: Optional[Any] = None
     source: str = "資料不足"
     source_url: Optional[str] = None
     fiscal_period: Optional[str] = None
     currency: str = "USD"
     unit: str = ""
     retrieved_at: Optional[str] = None
+    last_attempt_at: Optional[str] = None
+    last_success_at: Optional[str] = None
     market_data_timestamp: Optional[str] = None
+    trade_date: Optional[str] = None
     formula: Optional[str] = None
     status: str = "insufficient"  # verified | recheck | discrepancy | failed | insufficient
+    stale: bool = False
+    failure_type: Optional[str] = None  # missing_field | unauthorized | rate_limited | timeout | format_changed | invalid_value | stale
     note: Optional[str] = None
 
 
@@ -147,6 +177,9 @@ class ShareholderReturnMetrics(BaseModel):
 
 class AnalystRevisionData(BaseModel):
     fiscal_year_label: str = "Current FY (0y)"
+    fiscal_year_end: Optional[str] = None
+    currency: str = "USD"
+    eps_basis: str = "Consensus Adjusted EPS (Yahoo Finance)"
     current_estimate: Optional[float] = None
     days_7_ago: Optional[float] = None
     days_30_ago: Optional[float] = None
@@ -156,6 +189,7 @@ class AnalystRevisionData(BaseModel):
     rev_30d_pct: Optional[float] = None
     rev_60d_pct: Optional[float] = None
     rev_90d_pct: Optional[float] = None
+    rev_30d_note: Optional[str] = None
     num_analysts: Optional[int] = None
     up_7d: Optional[int] = None
     up_30d: Optional[int] = None
@@ -169,6 +203,8 @@ class AnalystRevisionData(BaseModel):
     next_fy_eps_growth: Optional[float] = None
     source: str = "Yahoo Finance 分析員共識"
     retrieved_at: Optional[str] = None
+    stale: bool = False
+    stale_note: Optional[str] = None
     snapshot_count: int = 0
     snapshots: List[Dict[str, Any]] = Field(default_factory=list)
 
@@ -273,7 +309,9 @@ class LawrenceDimensionScore(BaseModel):
     key: str
     label: str
     max_points: float
-    earned_points: float
+    earned_points: Optional[float] = None
+    available_points: float = 0.0
+    unrated: bool = False
     items: List[LawrenceSubScore] = Field(default_factory=list)
 
 
@@ -284,11 +322,15 @@ class LawrenceScoreResult(BaseModel):
     total_hard_rules: int = 8
     failed_count: int = 0
     insufficient_count: int = 0
-    status_bucket: str = "未通過初篩"  # 正式合資格 | 候選觀察名單 | 未通過初篩 | 資料不足
+    status_bucket: str = "未通過初篩"  # 正式合資格 | 待補 1 項 | 候選觀察名單 | 未通過初篩 | 資料不足
+    pending_missing_fields: List[Dict[str, str]] = Field(default_factory=list)
+    failed_labels: List[str] = Field(default_factory=list)
     screening_rules: List[LawrenceScreeningRule] = Field(default_factory=list)
     peg_reference: Optional[LawrenceScreeningRule] = None
     total_score: float = 0.0
     max_available_score: float = 100.0
+    covered_weight_pct: float = 0.0
+    missing_weight_pct: float = 100.0
     grade: str = "N/A"
     revision_window: str = "30d"
     dimensions: List[LawrenceDimensionScore] = Field(default_factory=list)
@@ -360,8 +402,13 @@ class StockMetrics(BaseModel):
     financial_currency: str = "USD"
     fx_rate_to_usd: float = 1.0
     is_adr: bool = False
+    is_multi_class: bool = False
+    is_seed_template: bool = False
+    trade_date: Optional[str] = None
     market_data_timestamp: Optional[str] = None
-    market_data_delayed_note: str = "Yahoo Finance 延遲報價（約延遲 15 分鐘）"
+    market_data_delayed_note: str = "Yahoo Finance 市場報價（約延遲 15 分鐘／休市採最後收盤）"
+    market_cap_detail: Optional[MarketCapDetail] = None
+    diagnostics_log: List[Dict[str, Any]] = Field(default_factory=list)
     pe_ratio: Optional[float] = None
     forward_pe: Optional[float] = None
     peg_ratio: Optional[float] = None

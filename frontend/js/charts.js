@@ -1,4 +1,4 @@
-import { PILLAR_META, fmtLargeUSD, fmtPct, fmtPrice, scoreColor } from "./formatters.js?v=20261212v2";
+import { PILLAR_META, fmtLargeUSD, fmtPct, fmtPrice, scoreColor } from "./formatters.js?v=20261213v3";
 
 const COMPARE_COLORS = ["#38bdf8", "#10b981", "#f59e0b", "#a78bfa", "#f43f5e"];
 

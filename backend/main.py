@@ -15,7 +15,7 @@ from fastapi.staticfiles import StaticFiles
 
 from .gics import GICS_SECTORS, GICS_ZH, normalize_gics_sector
 from .lawrence_score import LAWRENCE_CONFIG, LAWRENCE_VERSION, compute_lawrence_score
-from .market_data import _normalize_symbol, get_stock, get_universe, refresh_universe
+from .market_data import _normalize_symbol, get_stock, get_sync_state, get_universe, refresh_universe
 from .models import (
     DCFRequest,
     DataQualitySummary,
@@ -231,11 +231,14 @@ PRESET_STRATEGIES: List[Dict[str, Any]] = [
 def health() -> Dict[str, Any]:
     u = get_universe()
     sec_c = sum(1 for s in u if s.quality and s.quality.sec_verified)
+    mcap_c = sum(1 for s in u if s.market_cap is not None and not s.is_seed_template)
     return {
         "status": "ok",
-        "version": "2.0.0",
+        "version": "2.1.0",
         "universe_size": len(u),
         "sec_verified_count": sec_c,
+        "mcap_verified_count": mcap_c,
+        "sync_state": get_sync_state(),
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
 
@@ -332,14 +335,17 @@ def run_screener(flt: ScreenerFilter) -> Dict[str, Any]:
     else:
         results.sort(key=lambda x: _sort_value(x, flt.sort_by), reverse=reverse)
 
-    live_count = sum(1 for x in analyzed if "Yahoo" in x.data_source or "SEC" in x.data_source)
+    live_count = sum(1 for x in analyzed if not x.is_seed_template)
     sec_count = sum(1 for x in analyzed if x.quality.sec_verified)
     lawrence_eligible_count = sum(1 for x in analyzed if x.lawrence.eligible)
+    pending_one_count = sum(1 for x in analyzed if x.lawrence.status_bucket == "待補 1 項")
     return {
         "total_universe": len(analyzed),
         "live_count": live_count,
         "sec_count": sec_count,
         "lawrence_eligible_count": lawrence_eligible_count,
+        "pending_one_count": pending_one_count,
+        "sync_state": get_sync_state(),
         "matched": len(results),
         "items": [r.model_dump() for r in results],
     }
@@ -367,6 +373,7 @@ def get_stock_detail(
     out = analysis.model_dump()
     out["sector_medians"] = medians.get(sec) or {}
     out["research_note"] = note
+    out["sync_state"] = get_sync_state()
     return out
 
 
@@ -449,10 +456,22 @@ def get_industry_rankings(revision_window: str = Query("30d")) -> Dict[str, Any]
     cycles = list_biweekly_cycles()
     prev_snaps = load_cycle_snapshots(cycles[0]["cycle_id"]) if cycles else {}
 
+    # Compute "if this missing field is filled, how many stocks complete 8/8 screening" impact
+    unlock_counts: Dict[str, Dict[str, Any]] = {}
+    for x in analyzed:
+        if x.lawrence.failed_count == 0 and x.lawrence.insufficient_count == 1 and x.lawrence.pending_missing_fields:
+            f_info = x.lawrence.pending_missing_fields[0]
+            fk = f_info["field"]
+            entry = unlock_counts.setdefault(fk, {"field": fk, "label": f_info["label"], "count": 0, "tickers": []})
+            entry["count"] += 1
+            entry["tickers"].append(x.ticker)
+    unlock_impact = sorted(unlock_counts.values(), key=lambda z: -z["count"])
+
     sectors_out: List[Dict[str, Any]] = []
     for gics in GICS_SECTORS:
         group = [x for x in analyzed if x.gics_sector == gics]
         eligible = sorted([x for x in group if x.lawrence.eligible], key=lambda x: x.lawrence.total_score, reverse=True)
+        pending_one = sorted([x for x in group if x.lawrence.status_bucket == "待補 1 項"], key=lambda x: x.lawrence.total_score, reverse=True)
         candidates = sorted([x for x in group if x.lawrence.status_bucket == "候選觀察名單"], key=lambda x: x.lawrence.total_score, reverse=True)
         failed = sorted([x for x in group if x.lawrence.status_bucket == "未通過初篩"], key=lambda x: x.lawrence.total_score, reverse=True)
         insuff = sorted([x for x in group if x.lawrence.status_bucket == "資料不足"], key=lambda x: x.data_quality.completeness_pct, reverse=True)
@@ -462,7 +481,7 @@ def get_industry_rankings(revision_window: str = Query("30d")) -> Dict[str, Any]
             prev = prev_snaps.get(x.ticker)
             prev_rank = prev.get("sector_rank") if prev else None
             rank_change = (prev_rank - rank) if (prev_rank is not None and rank is not None) else None
-            dims = {d.key: d.earned_points for d in x.lawrence.dimensions}
+            dims = {d.key: (None if d.unrated else d.earned_points) for d in x.lawrence.dimensions}
             return {
                 "rank": rank,
                 "prev_rank": prev_rank,
@@ -471,19 +490,27 @@ def get_industry_rankings(revision_window: str = Query("30d")) -> Dict[str, Any]
                 "name": x.name,
                 "zh_name": x.zh_name,
                 "market_cap": x.market_cap,
+                "market_cap_method": x.market_cap_detail.method if x.market_cap_detail else "insufficient",
+                "market_cap_label": x.market_cap_detail.label if x.market_cap_detail else "資料不足",
                 "price": x.price,
                 "alphalens_score": x.score.total,
                 "alphalens_grade": x.score.grade,
                 "lawrence_score": x.lawrence.total_score,
                 "lawrence_max_available": x.lawrence.max_available_score,
+                "lawrence_covered_pct": x.lawrence.covered_weight_pct,
                 "lawrence_grade": x.lawrence.grade,
-                "passed_rules": f"{x.lawrence.passed_count}/{x.lawrence.total_hard_rules}",
+                "passed_count": x.lawrence.passed_count,
+                "failed_count": x.lawrence.failed_count,
+                "insufficient_count": x.lawrence.insufficient_count,
+                "passed_rules": f"{x.lawrence.passed_count}通/{x.lawrence.failed_count}未達/{x.lawrence.insufficient_count}缺",
+                "pending_missing_fields": x.lawrence.pending_missing_fields,
+                "failed_labels": x.lawrence.failed_labels,
                 "status_bucket": x.lawrence.status_bucket,
-                "growth_score": dims.get("growth", 0.0),
-                "quality_score": dims.get("quality", 0.0),
-                "valuation_score": dims.get("valuation", 0.0),
-                "revision_score": dims.get("revision_catalyst", 0.0),
-                "moat_score": dims.get("competitive_position", 0.0),
+                "growth_score": dims.get("growth"),
+                "quality_score": dims.get("quality"),
+                "valuation_score": dims.get("valuation"),
+                "revision_score": dims.get("revision_catalyst"),
+                "moat_score": dims.get("competitive_position"),
                 "eps_rev_30d": x.analyst_revisions.rev_30d_pct if x.analyst_revisions else None,
                 "fair_value": x.valuation.blended_fair_value,
                 "margin_of_safety": x.valuation.margin_of_safety_pct,
@@ -499,7 +526,9 @@ def get_industry_rankings(revision_window: str = Query("30d")) -> Dict[str, Any]
                 "label": GICS_ZH.get(gics, gics),
                 "total_in_sector": len(group),
                 "eligible_count": len(eligible),
+                "pending_one_count": len(pending_one),
                 "top10": top10,
+                "pending_one": [to_row(x, None) for x in pending_one],
                 "candidates": [to_row(x, None) for x in candidates],
                 "failed_screening": [to_row(x, None) for x in failed],
                 "insufficient_data": [to_row(x, None) for x in insuff],
@@ -508,9 +537,11 @@ def get_industry_rankings(revision_window: str = Query("30d")) -> Dict[str, Any]
         )
 
     return {
-        "universe_scope_note": f"目前研究股票池共 {len(analyzed)} 檔美股（非全美股市場排名）；僅通過全部 8 項 Lawrence 硬性初篩者進入正式 Top 10，絕不降低標準填滿 10 檔。",
+        "universe_scope_note": f"目前研究股票池共 {len(analyzed)} 檔美股（非全美股市場排名）；僅通過全部 8/8 項 Lawrence 硬性初篩者進入正式 Top 10，絕不降低標準填滿 10 檔。",
         "total_universe": len(analyzed),
         "revision_window": revision_window,
+        "sync_state": get_sync_state(),
+        "unlock_impact": unlock_impact,
         "last_cycle": cycles[0] if cycles else None,
         "sectors": sectors_out,
     }
@@ -551,12 +582,23 @@ def get_data_quality_center() -> Dict[str, Any]:
             }
         )
 
+    unlock_counts: Dict[str, Dict[str, Any]] = {}
+    for x in analyzed:
+        if x.lawrence.failed_count == 0 and x.lawrence.insufficient_count == 1 and x.lawrence.pending_missing_fields:
+            f_info = x.lawrence.pending_missing_fields[0]
+            fk = f_info["field"]
+            entry = unlock_counts.setdefault(fk, {"field": fk, "label": f_info["label"], "count": 0, "tickers": []})
+            entry["count"] += 1
+            entry["tickers"].append(x.ticker)
+
     rows.sort(key=lambda r: (r["completeness_pct"], r["ticker"]))
     avg_comp = round(sum(r["completeness_pct"] for r in rows) / max(1, len(rows)), 1)
     return {
         "total_universe": len(rows),
         "avg_completeness_pct": avg_comp,
         "status_counts": status_counts,
+        "unlock_impact": sorted(unlock_counts.values(), key=lambda z: -z["count"]),
+        "sync_state": get_sync_state(),
         "items": rows,
     }
 
@@ -679,6 +721,7 @@ def get_biweekly_dashboard() -> Dict[str, Any]:
         "next_priority": next_priority,
         "cycles": cycles,
         "items": research_items,
+        "sync_state": get_sync_state(),
         "versions": {"alphalens": ALPHALENS_SCORE_VERSION, "lawrence": LAWRENCE_VERSION},
     }
 
@@ -688,7 +731,7 @@ def create_biweekly_snapshot() -> Dict[str, Any]:
     rankings = get_industry_rankings("30d")
     rows = []
     for sec in rankings["sectors"]:
-        for r in sec["top10"] + sec["candidates"] + sec["failed_screening"] + sec["insufficient_data"]:
+        for r in sec["top10"] + sec.get("pending_one", []) + sec["candidates"] + sec["failed_screening"] + sec["insufficient_data"]:
             rows.append(
                 {
                     "ticker": r["ticker"],
@@ -738,6 +781,7 @@ def export_research_data(format: str = Query("csv", description="csv, excel, jso
     if format == "json":
         payload = {
             "exported_at": datetime.now(timezone.utc).isoformat(),
+            "sync_state": get_sync_state(),
             "versions": {"alphalens": ALPHALENS_SCORE_VERSION, "lawrence": LAWRENCE_VERSION},
             "universe_count": len(analyzed),
             "stocks": [x.model_dump() for x in analyzed],
@@ -756,9 +800,9 @@ def export_research_data(format: str = Query("csv", description="csv, excel, jso
     buf.write("\ufeff")
     writer = csv.writer(buf)
     writer.writerow([
-        "Ticker", "Company", "GICS Sector", "Price", "Market Cap ($B)",
-        "AlphaLens Score", "AlphaLens Grade", "Lawrence Eligible", "Lawrence Passed",
-        "Lawrence Score", "Rev Growth 1Y (%)", "Rev CAGR 3Y (%)", "Rev CAGR 5Y (%)",
+        "Ticker", "Company", "GICS Sector", "Price", "Trade Date", "Market Cap ($B)", "Market Cap Method",
+        "AlphaLens Score", "AlphaLens Grade", "Lawrence Eligible", "Lawrence Screening (Pass/Fail/Missing)",
+        "Lawrence Score", "Lawrence Covered Weight (%)", "Rev Growth 1Y (%)", "Rev CAGR 3Y (%)", "Rev CAGR 5Y (%)",
         "EPS Growth 1Y (%)", "EPS CAGR 3Y (%)", "FCF Annual ($B)", "ROIC 3Y Avg (%)",
         "ROA (%)", "D/E (x)", "P/E", "Fwd P/E", "PEG", "EPS Rev 30d (%)",
         "Fair Value", "Margin of Safety (%)", "Data Completeness (%)",
@@ -772,11 +816,12 @@ def export_research_data(format: str = Query("csv", description="csv, excel, jso
         ar = x.analyst_revisions
         rn = notes.get(x.ticker, {})
         writer.writerow([
-            x.ticker, x.name, x.gics_sector, x.price,
+            x.ticker, x.name, x.gics_sector, x.price, x.trade_date or "",
             round(x.market_cap / 1e9, 2) if x.market_cap else "",
+            x.market_cap_detail.label if x.market_cap_detail else "",
             x.score.total, x.score.grade, "YES" if x.lawrence.eligible else "NO",
-            f"{x.lawrence.passed_count}/{x.lawrence.total_hard_rules}",
-            x.lawrence.total_score,
+            f"{x.lawrence.passed_count}通/{x.lawrence.failed_count}未達/{x.lawrence.insufficient_count}缺",
+            x.lawrence.total_score, x.lawrence.covered_weight_pct,
             rg.annual_1y if rg else "", rg.cagr_3y if rg else "", rg.cagr_5y if rg else "",
             eg.annual_1y if eg else "", eg.cagr_3y if eg else "",
             round(cf.annual_fcf / 1e9, 2) if (cf and cf.annual_fcf is not None) else "",

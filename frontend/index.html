@@ -14,7 +14,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&family=Noto+Sans+TC:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=20261212v2" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261213v3" />
 </head>
 <body>
   <div class="app-shell">
@@ -82,9 +82,9 @@
           <span>安裝 App</span>
         </button>
 
-        <button class="btn btn-outline btn-sm" id="sync-yahoo-btn" title="同步 SEC EDGAR 官方財報、分析員共識與 Yahoo Finance 即時報價">
+        <button class="btn btn-outline btn-sm" id="sync-yahoo-btn" title="同步 SEC EDGAR 官方財報、分析員共識與 Yahoo Finance 市場數據">
           <span class="sync-dot" id="sync-dot"></span>
-          <span id="sync-btn-label">同步 SEC + 即時</span>
+          <span id="sync-btn-label">同步 SEC + 市場</span>
         </button>
 
         <button class="btn-icon" id="theme-toggle-btn" title="切換深色 / 淺色主題" aria-label="切換主題">
@@ -106,7 +106,7 @@
 
     <!-- Footer -->
     <footer class="app-footer">
-      <span>AlphaLens 美股基本面分析與選股平台 v2 · SEC EDGAR 10-K/10-Q/20-F 官方財報 ＋ Yahoo Finance 即時報價與分析員共識</span>
+      <span>AlphaLens 美股基本面分析與選股平台 v2 · SEC EDGAR 10-K/10-Q/20-F 官方財報 ＋ Yahoo Finance 市場報價與分析員共識</span>
       <span>本平台基本面評分、Lawrence 雙週模型與 DCF 估值僅供投資研究參考，不構成任何投資建議。</span>
     </footer>
   </div>
@@ -166,6 +166,6 @@
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
   <div id="chart-tooltip" class="chart-tooltip" hidden></div>
 
-  <script type="module" src="/static/js/app.js?v=20261212v2"></script>
+  <script type="module" src="/static/js/app.js?v=20261213v3"></script>
 </body>
 </html>

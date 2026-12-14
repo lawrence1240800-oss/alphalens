@@ -307,6 +307,92 @@ def _compute_invested_capital(
     return ic
 
 
+def extract_sec_common_shares(
+    facts: Dict[str, Any],
+    diluted_ref: Optional[float] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Extract the latest audited/filed common shares outstanding from SEC Company Facts.
+    Strictly prioritizes dei:EntityCommonStockSharesOutstanding (cover page, 10-K/10-Q)
+    and falls back to us-gaap:CommonStockSharesOutstanding.
+    NEVER uses WeightedAverageNumberOfDilutedSharesOutstanding, float, or issued shares.
+    Performs SEC 2022 unit-scaling sanity check against us-gaap / diluted reference.
+    """
+    candidates: List[Tuple[int, str, str, str, str, float, str]] = []
+    # (priority, end_date, filed_date, form, tag, val, unit)
+    sources = [
+        (0, "dei", "EntityCommonStockSharesOutstanding", "dei:EntityCommonStockSharesOutstanding"),
+        (1, "us-gaap", "CommonStockSharesOutstanding", "us-gaap:CommonStockSharesOutstanding"),
+    ]
+    ug_latest_val: Optional[float] = None
+
+    for prio, tax, concept, full_tag in sources:
+        block = facts.get(tax, {}).get(concept, {})
+        if not isinstance(block, dict):
+            continue
+        units = block.get("units", {})
+        entries = units.get("shares") or []
+        best_for_tag = None
+        for e in entries:
+            form = str(e.get("form", "")).upper()
+            if form not in ("10-K", "10-K/A", "10-Q", "10-Q/A", "20-F", "20-F/A"):
+                continue
+            val = e.get("val")
+            end_s = str(e.get("end", ""))[:10]
+            filed_s = str(e.get("filed", ""))[:10]
+            if val is None or not end_s:
+                continue
+            try:
+                fval = float(val)
+            except (TypeError, ValueError):
+                continue
+            if fval <= 0:
+                continue
+            key = (end_s, filed_s)
+            if best_for_tag is None or key > (best_for_tag[1], best_for_tag[2]):
+                best_for_tag = (prio, end_s, filed_s, form, full_tag, fval, "shares")
+        if best_for_tag:
+            if prio == 1:
+                ug_latest_val = best_for_tag[5]
+            candidates.append(best_for_tag)
+
+    if not candidates:
+        return None
+
+    # Prefer dei:EntityCommonStockSharesOutstanding if available and not older than us-gaap by >180d
+    dei_c = next((c for c in candidates if c[0] == 0), None)
+    ug_c = next((c for c in candidates if c[0] == 1), None)
+    chosen = dei_c or ug_c
+    if dei_c and ug_c:
+        d_dei = _parse_date(dei_c[1])
+        d_ug = _parse_date(ug_c[1])
+        if d_dei and d_ug and (d_ug - d_dei).days > 180:
+            chosen = ug_c
+
+    if not chosen:
+        return None
+
+    _, end_s, filed_s, form, tag, val, unit = chosen
+
+    # SEC 2022 DQ reminder unit-error guard (e.g. reported in thousands/millions instead of actual shares)
+    unit_error_flag: Optional[str] = None
+    ref_cmp = ug_latest_val if (tag.startswith("dei:") and ug_latest_val) else diluted_ref
+    if ref_cmp and ref_cmp > 0:
+        ratio = val / ref_cmp
+        if ratio > 50.0 or ratio < 0.02:
+            unit_error_flag = f"{tag}={val:,.0f} 與對照股數 {ref_cmp:,.0f} 相差超過 50 倍（疑似單位申報誤植）"
+
+    return {
+        "value": val,
+        "unit": unit,
+        "as_of_date": end_s,
+        "filing_date": filed_s,
+        "form": form,
+        "tag": tag,
+        "unit_error_flag": unit_error_flag,
+    }
+
+
 def fetch_sec_edgar_bundle(
     ticker: str,
     sector: str,
@@ -497,8 +583,31 @@ def fetch_sec_edgar_bundle(
 
     all_years = sorted(set(rev_s.keys()) | set(ni_s.keys()) | set(assets_s.keys()))
     recent_years = [y for y in all_years if y.isdigit() and int(y) >= 2016][-9:]  # keep 9 so 8th has prior year for Avg IC/Assets
+
+    # Always extract latest SEC cover-page common shares outstanding (even for newly redomiciled CIKs like XOM 0002115436 that only have 10-Q so far!)
+    latest_dil_ref = None
+    if shares_dil_s:
+        latest_dil_ref = shares_dil_s.get(sorted(shares_dil_s.keys())[-1])
+    sec_common_shares = extract_sec_common_shares(facts, diluted_ref=latest_dil_ref)
+
     if not recent_years:
-        return None
+        # Return partial SEC bundle with shares & CIK so single-class Market Cap derivation still works!
+        return {
+            "cik": cik,
+            "sec_url": f"https://www.sec.gov/edgar/browse/?CIK={cik}",
+            "historical": [],
+            "quarterly": [],
+            "latest": None,
+            "prev": None,
+            "revenue_growth_detail": None,
+            "eps_growth_detail": None,
+            "cash_flow_detail": None,
+            "roic_detail": None,
+            "diagnostics": None,
+            "sec_common_shares": sec_common_shares,
+            "money_unit_used": money_unit_used,
+            "partial_only": True,
+        }
 
     fx = fx_rate_to_usd if (money_unit_used != "USD" and fx_rate_to_usd > 0) else 1.0
 
@@ -943,7 +1052,9 @@ def fetch_sec_edgar_bundle(
         "cash_flow_detail": cash_flow_detail,
         "roic_detail": roic_detail,
         "diagnostics": diagnostics,
+        "sec_common_shares": sec_common_shares,
         "money_unit_used": money_unit_used,
+        "partial_only": False,
     }
 
 
