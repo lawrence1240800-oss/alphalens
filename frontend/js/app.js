@@ -2488,7 +2488,7 @@ function renderBiweeklyView() {
     </div>
 
     <div class="kpi-strip">
-      <div class="kpi-card"><span class="kpi-label">研究完成進度</span><span class="kpi-value mono">${d.completed_count} <span style="font-size:13px;color:var(--text-muted)">/ ${d.total_universe}</span></span><span class="kpi-note">評估中 ${d.in_progress_count} · 需覆核 ${d.needs_review_count}</span></div>
+      <div class="kpi-card"><span class="kpi-label">合資格公司人工覆核</span><span class="kpi-value mono">${d.eligible_reviewed_count ?? 0} <span style="font-size:13px;color:var(--text-muted)">/ ${d.eligible_company_count ?? 0} 間</span></span><span class="kpi-note">全池初篩已完成 ${d.screened_complete_count ?? d.total_universe}/${d.total_universe} 檔 · 評估中 ${d.in_progress_count} · 需覆核 ${d.needs_review_count}</span></div>
       <div class="kpi-card"><span class="kpi-label">基本面變化（改善 / 惡化）</span><span class="kpi-value mono"><span class="pos">🟢 ${fc.improved_count || 0}</span> / <span class="neg">🔴 ${fc.deteriorated_count || 0}</span></span><span class="kpi-note">對比 ${escapeHtml(fc.baseline_cycle?.cycle_id || "尚未封存上輪")}</span></div>
       <div class="kpi-card"><span class="kpi-label">基本面警報待覆核</span><span class="kpi-value mono neg">🚩 ${d.red_flag_total_stocks || 0} 間</span><span class="kpi-note">供人工覆核，不改動評分權重</span></div>
       <div class="kpi-card"><span class="kpi-label">新入榜 / 跌出 / 歷史週期</span><span class="kpi-value mono"><span class="pos">+${d.new_entries.length}</span> / <span class="neg">-${d.dropped_out.length}</span> · ${d.cycles.length}輪</span><span class="kpi-note">平均完整度 ${d.avg_completeness_pct}%</span></div>
@@ -2652,6 +2652,7 @@ function renderBiweeklyView() {
             <a class="btn btn-outline btn-sm" href="/api/biweekly/report/export?format=json" download>下載 JSON</a>
           </div>
         </div>
+        ${rep.top_action ? `<div style="padding:10px 12px;border-radius:8px;background:rgba(59,130,246,0.12);border:1px solid var(--accent);margin:8px 0 12px;font-size:12px"><strong>🎯 本輪最優先動作：</strong>${escapeHtml(rep.top_action.title)}<div style="color:var(--text-secondary);margin-top:3px">${escapeHtml(rep.top_action.reason || "")}</div></div>` : ""}
         <h4 style="margin:10px 0 6px;font-size:14px">1. 最值得深入研究嘅 10 隻股票</h4>
         <div class="table-wrap" style="margin-bottom:12px">
           <table class="data-table">
