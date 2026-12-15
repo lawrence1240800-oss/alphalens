@@ -120,8 +120,19 @@ class EpsGrowthMetrics(BaseModel):
     annual_1y_note: Optional[str] = None
     cagr_3y_note: Optional[str] = None
     cagr_5y_note: Optional[str] = None
+    annual_1y_classification: Optional[str] = None  # normal | turnaround | zero_base | profit_to_loss | persistent_loss | missing
+    cagr_3y_classification: Optional[str] = None
+    cagr_5y_classification: Optional[str] = None
+    is_turnaround: bool = False
     current_fy_eps: Optional[float] = None
     prev_fy_eps: Optional[float] = None
+    annual_1y_start_fy: Optional[str] = None
+    annual_1y_end_fy: Optional[str] = None
+    cagr_3y_start_fy: Optional[str] = None
+    cagr_3y_end_fy: Optional[str] = None
+    cagr_3y_start_eps: Optional[float] = None
+    cagr_3y_end_eps: Optional[float] = None
+    cagr_3y_years: Optional[int] = None
     eps_basis: str = "GAAP Diluted EPS"
 
 
@@ -135,6 +146,7 @@ class CashFlowMetrics(BaseModel):
     fcf_yield: Optional[float] = None
     fcf_growth_1y: Optional[float] = None
     fcf_3y_trend: Optional[str] = None
+    fcf_basis: str = "年度標準 FCF (OCF − CapEx)"
     vendor_diff_note: Optional[str] = None
 
 
@@ -223,18 +235,43 @@ class AIResearchSuggestion(BaseModel):
     ticker: str
     status: str = "suggested"  # suggested | confirmed | dismissed
     engine: str = "Evidence-Grounded SEC/News Synthesizer"
+    ai_connected: bool = False
+    ai_connection_label: str = "AI 未連接（SEC／官方財報證據彙整模式，可複製指令供外部模型或手動完成）"
     generated_at: str
     confirmed_at: Optional[str] = None
-    suggested_catalyst_score: float
+    confirmed_source: Optional[str] = None
+    prev_catalyst_score: Optional[float] = None
+    prev_moat_score: Optional[float] = None
+    suggested_catalyst_score: Optional[float] = None
     catalyst_rationale: str
+    catalyst_verification_condition: str = ""
     catalyst_evidence: List[AIEvidenceItem] = Field(default_factory=list)
     catalyst_risks: List[str] = Field(default_factory=list)
-    suggested_moat_score: float
+    suggested_moat_score: Optional[float] = None
     moat_rationale: str
+    moat_verification_condition: str = ""
     moat_evidence: List[AIEvidenceItem] = Field(default_factory=list)
     moat_risks: List[str] = Field(default_factory=list)
+    growth_drivers: List[str] = Field(default_factory=list)
+    potential_risks: List[str] = Field(default_factory=list)
+    management_guidance_summary: str = ""
+    copyable_prompt: str = ""
     sources_checked: List[Dict[str, str]] = Field(default_factory=list)
     disclaimer: str = "AI 建議（僅供研究參考，未經研究員確認前絕不納入正式 Lawrence 評分與產業 Top 10 排名）"
+
+
+class FundamentalRedFlag(BaseModel):
+    key: str
+    label: str
+    severity: str = "medium"  # high | medium | info
+    detail: str
+    rule: str = ""
+    prev_value: Optional[str] = None
+    curr_value: Optional[str] = None
+    source: str = ""
+    threshold_status: str = "已設門檻"  # 已設門檻 | 未設門檻 | 無法判斷
+    metric_value: Optional[str] = None
+    period: Optional[str] = None
 
 
 class FScoreCriterion(BaseModel):
@@ -316,7 +353,10 @@ class LawrenceScreeningRule(BaseModel):
     threshold: str
     actual_value: Optional[Any] = None
     formatted_value: str = "資料不足"
-    status: str  # passed | failed | insufficient
+    status: str  # passed | failed | not_meaningful | insufficient
+    nm_subtype: Optional[str] = None  # turnaround | zero_base | persistent_loss
+    missing_reason_type: Optional[str] = None  # retryable | insufficient_history | stale | source_conflict
+    retryable: bool = False
     reason: str = ""
     hard_filter: bool = True
 
@@ -350,8 +390,16 @@ class LawrenceScoreResult(BaseModel):
     total_hard_rules: int = 8
     failed_count: int = 0
     insufficient_count: int = 0
-    status_bucket: str = "未通過初篩"  # 正式合資格 | 待補 1 項 | 候選觀察名單 | 未通過初篩 | 資料不足
-    pending_missing_fields: List[Dict[str, str]] = Field(default_factory=list)
+    not_meaningful_count: int = 0
+    turnaround_count: int = 0
+    is_turnaround: bool = False
+    screen_covered_count: int = 0
+    screen_coverage_pct: float = 0.0
+    status_bucket: str = "未通過初篩"  # 正式合資格 | Turnaround 觀察（待覆核） | 待核實 1 項 | 候選觀察名單 | 未通過初篩 | 資料不足
+    pending_missing_fields: List[Dict[str, Any]] = Field(default_factory=list)
+    retryable_missing_fields: List[Dict[str, Any]] = Field(default_factory=list)
+    turnaround_fields: List[Dict[str, Any]] = Field(default_factory=list)
+    not_meaningful_fields: List[Dict[str, Any]] = Field(default_factory=list)
     failed_labels: List[str] = Field(default_factory=list)
     screening_rules: List[LawrenceScreeningRule] = Field(default_factory=list)
     peg_reference: Optional[LawrenceScreeningRule] = None
@@ -359,6 +407,9 @@ class LawrenceScoreResult(BaseModel):
     max_available_score: float = 100.0
     covered_weight_pct: float = 0.0
     missing_weight_pct: float = 100.0
+    missing_weight_label: str = ""
+    coverage_group: str = ""
+    is_draft_rank: bool = True
     grade: str = "N/A"
     revision_window: str = "30d"
     dimensions: List[LawrenceDimensionScore] = Field(default_factory=list)
@@ -403,6 +454,10 @@ class ValuationSummary(BaseModel):
 
 class DataQualitySummary(BaseModel):
     completeness_pct: float = 0.0
+    screen_coverage_pct: float = 0.0
+    screen_covered_count: int = 0
+    screen_total_count: int = 8
+    screen_missing_fields: List[str] = Field(default_factory=list)
     verified_count: int = 0
     recheck_count: int = 0
     discrepancy_count: int = 0
@@ -494,6 +549,9 @@ class StockAnalysis(StockMetrics):
     quality: QualityDiagnostics
     lawrence: LawrenceScoreResult
     data_quality: DataQualitySummary
+    red_flags: List[FundamentalRedFlag] = Field(default_factory=list)
+    red_flag_count: int = 0
+    company_group_key: Optional[str] = None
 
 
 class ScreenerFilter(BaseModel):

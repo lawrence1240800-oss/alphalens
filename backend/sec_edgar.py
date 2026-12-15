@@ -262,25 +262,49 @@ def _extract_quarterly_series(
 def _safe_growth_pct(curr: Optional[float], prev: Optional[float]) -> Tuple[Optional[float], Optional[str]]:
     if curr is None or prev is None:
         return None, "資料不足"
-    if prev <= 0 and curr > 0:
-        return None, "N/M（虧轉盈）"
-    if prev > 0 and curr <= 0:
-        return None, "N/M（盈轉虧）"
+    if prev < 0 and curr > 0:
+        return None, "N/M，虧轉盈（Turnaround）"
+    if prev == 0 and curr > 0:
+        return None, "N/M，零基期"
+    if prev > 0 and curr == 0:
+        return -100.0, "未達標（由盈轉零 -100%）"
+    if prev > 0 and curr < 0:
+        return None, "由盈轉虧，未達正增長門檻（不顯示虛假增長率）"
     if prev <= 0 and curr <= 0:
-        return None, "N/M（持續虧損）"
+        return None, "N/M，持續虧損"
     return round(((curr / prev) - 1.0) * 100.0, 2), None
 
 
 def _safe_cagr_pct(curr: Optional[float], base: Optional[float], years: int) -> Tuple[Optional[float], Optional[str]]:
     if curr is None or base is None or years <= 0:
         return None, "資料不足"
-    if base <= 0 and curr > 0:
-        return None, "N/M（基期為負，虧轉盈）"
-    if base > 0 and curr <= 0:
-        return None, "N/M（當期為負，盈轉虧）"
+    if base < 0 and curr > 0:
+        return None, "N/M，虧轉盈（Turnaround）"
+    if base == 0 and curr > 0:
+        return None, "N/M，零基期"
+    if base > 0 and curr == 0:
+        return -100.0, "未達標（-100%）"
+    if base > 0 and curr < 0:
+        return None, "由盈轉虧，未達正增長門檻（不顯示虛假 CAGR）"
     if base <= 0 and curr <= 0:
-        return None, "N/M（基期與當期皆為負）"
+        return None, "N/M，持續虧損"
     return round((((curr / base) ** (1.0 / years)) - 1.0) * 100.0, 2), None
+
+
+def _classify_eps_transition(curr: Optional[float], base: Optional[float]) -> str:
+    if curr is None or base is None:
+        return "missing"
+    if base < 0 and curr > 0:
+        return "turnaround"
+    if base == 0 and curr > 0:
+        return "zero_base"
+    if base > 0 and curr == 0:
+        return "normal"
+    if base > 0 and curr < 0:
+        return "profit_to_loss"
+    if base <= 0 and curr <= 0:
+        return "persistent_loss"
+    return "normal"
 
 
 def _roic_status(roic: Optional[float]) -> str:
@@ -894,6 +918,9 @@ def fetch_sec_edgar_bundle(
     eps_g_1y, eps_g_1y_note = _safe_growth_pct(eps_s.get(y1), eps_s.get(eps_prev_yr) if eps_prev_yr else None)
     eps_cagr_3y, eps_cagr_3y_note = _safe_cagr_pct(eps_s.get(y1), eps_s.get(eps_y3) if eps_y3 else None, 3)
     eps_cagr_5y, eps_cagr_5y_note = _safe_cagr_pct(eps_s.get(y1), eps_s.get(eps_y5) if eps_y5 else None, 5)
+    eps_1y_cls = _classify_eps_transition(eps_s.get(y1), eps_s.get(eps_prev_yr) if eps_prev_yr else None)
+    eps_3y_cls = _classify_eps_transition(eps_s.get(y1), eps_s.get(eps_y3) if eps_y3 else None)
+    eps_5y_cls = _classify_eps_transition(eps_s.get(y1), eps_s.get(eps_y5) if eps_y5 else None)
 
     q_eps_yoy: Optional[float] = None
     q_eps_list = [(dt, q_eps[dt]) for dt in sorted(q_eps.keys()) if q_eps[dt] is not None]
@@ -908,6 +935,10 @@ def fetch_sec_edgar_bundle(
         annual_1y_note=eps_g_1y_note,
         cagr_3y_note=eps_cagr_3y_note,
         cagr_5y_note=eps_cagr_5y_note,
+        annual_1y_classification=eps_1y_cls,
+        cagr_3y_classification=eps_3y_cls,
+        cagr_5y_classification=eps_5y_cls,
+        is_turnaround=(eps_1y_cls == "turnaround" or eps_3y_cls == "turnaround"),
         current_fy_eps=latest_h.eps,
         prev_fy_eps=hist_by_yr[eps_prev_yr].eps if (eps_prev_yr and eps_prev_yr in hist_by_yr) else None,
         eps_basis="GAAP Diluted EPS (SEC 10-K)" if not is_adr else "IFRS Diluted EPS (SEC 20-F)",

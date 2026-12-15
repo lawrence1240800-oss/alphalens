@@ -18,8 +18,16 @@ from fastapi.staticfiles import StaticFiles
 
 from . import consensus_store, importer
 from .ai_research import generate_ai_research_suggestion
+from .fundamental_monitor import (
+    build_biweekly_research_report,
+    canonical_company_key,
+    compute_fundamental_changes,
+    deduplicate_company_rankings,
+    detect_fundamental_red_flags,
+    render_biweekly_report_markdown,
+)
 from .gics import GICS_SECTORS, GICS_ZH, normalize_gics_sector
-from .lawrence_score import LAWRENCE_CONFIG, LAWRENCE_VERSION, compute_lawrence_score
+from .lawrence_score import LAWRENCE_CONFIG, LAWRENCE_VERSION, _detect_eps_turnaround, _resolve_unified_annual_fcf, compute_lawrence_score
 from .market_data import _bump_data_version, _normalize_symbol, get_stock, get_sync_state, get_universe, refresh_universe
 from .models import (
     AnalystRevisionData,
@@ -37,13 +45,17 @@ from .scoring import ALPHALENS_SCORE_VERSION, PILLAR_WEIGHTS, compute_fundamenta
 from .sec_edgar import fallback_quality_diagnostics
 from .storage import (
     delete_saved_filter,
+    export_full_db_backup,
     get_ai_suggestion,
     get_import_job,
+    get_meta,
     get_private_research_link,
     get_research_note,
     get_storage_info,
+    get_table_row_counts,
     get_update_logs,
     init_db,
+    list_all_ai_suggestions,
     list_all_research_notes,
     list_biweekly_cycles,
     list_import_jobs,
@@ -53,14 +65,17 @@ from .storage import (
     load_cycle_snapshots,
     load_universe_registry,
     remove_watchlist,
+    restore_full_db_backup,
     save_ai_suggestion,
     save_biweekly_cycle,
     save_custom_filter,
     save_stock_cache,
+    set_meta,
     update_ai_suggestion_status,
     update_watchlist_item,
     upsert_research_note,
     upsert_watchlist,
+    verify_persistence_roundtrip,
 )
 from .valuation import compute_valuation
 
@@ -124,8 +139,32 @@ def _analyze(
     research_note: Optional[Dict[str, Any]] = None,
     revision_window: str = "30d",
 ) -> StockAnalysis:
+    stock = stock.model_copy(deep=True)
     stock.gics_sector = normalize_gics_sector(stock.gics_sector or stock.sector)
     stock.sector = stock.gics_sector
+
+    # P0-5: Strictly unify Annual FCF (OCF - CapEx) even for previously cached records
+    unified_fcf = _resolve_unified_annual_fcf(stock)
+    if unified_fcf is not None:
+        stock.free_cash_flow = unified_fcf
+        if stock.cash_flow_detail:
+            stock.cash_flow_detail.annual_fcf = unified_fcf
+            stock.cash_flow_detail.fcf_basis = "年度標準 FCF (OCF − CapEx)"
+            if stock.market_cap and stock.market_cap > 0:
+                stock.cash_flow_detail.fcf_yield = round((unified_fcf / stock.market_cap) * 100.0, 2)
+                stock.fcf_yield = stock.cash_flow_detail.fcf_yield
+
+    # P0-1: Hydrate EPS Turnaround classification on cached records too
+    t_1y, t_3y = _detect_eps_turnaround(stock)
+    if stock.eps_growth_detail:
+        if t_1y:
+            stock.eps_growth_detail.annual_1y_classification = "turnaround"
+            stock.eps_growth_detail.annual_1y_note = "Turnaround（虧轉盈）"
+            stock.eps_growth_detail.is_turnaround = True
+        if t_3y:
+            stock.eps_growth_detail.cagr_3y_classification = "turnaround"
+            stock.eps_growth_detail.cagr_3y_note = "Turnaround（基期虧損，虧轉盈）"
+            stock.eps_growth_detail.is_turnaround = True
 
     valuation = compute_valuation(stock, dcf_params)
     wacc = float(valuation.assumptions.get("discount_rate", 9.0))
@@ -144,22 +183,55 @@ def _analyze(
         revision_window=revision_window,
     )
 
-    dq = stock.data_quality
-    if dq is None:
-        dq = DataQualitySummary(
-            completeness_pct=35.0 if stock.historical else 15.0,
-            recheck_count=1,
-            overall_status="recheck",
-            missing_fields=["尚未同步 SEC EDGAR 官方財報與分析員共識"],
-            last_successful_update=stock.updated_at,
-        )
+    dq = stock.data_quality.model_copy(deep=True) if stock.data_quality is not None else DataQualitySummary(
+        completeness_pct=35.0 if stock.historical else 15.0,
+        recheck_count=1,
+        overall_status="recheck",
+        missing_fields=["尚未同步 SEC EDGAR 官方財報與分析員共識"],
+        last_successful_update=stock.updated_at,
+    )
+
+    # P0-4: Reclassify legacy Yahoo Levered FCF vendor definition differences as "不同口徑供參考"
+    fcf_vendor_notes = [d for d in (dq.discrepancies or []) if d.startswith("FCF 口徑差異")]
+    if fcf_vendor_notes and stock.cash_flow_detail and not stock.cash_flow_detail.vendor_diff_note:
+        stock.cash_flow_detail.vendor_diff_note = f"不同口徑供參考：{fcf_vendor_notes[0]}"
+    cleaned_disc = [d for d in (dq.discrepancies or []) if not d.startswith("FCF 口徑差異")]
+    dq.discrepancies = cleaned_disc
+    dq.discrepancy_count = len(cleaned_disc)
+    if dq.overall_status == "discrepancy" and dq.discrepancy_count == 0:
+        if dq.failed_count > 0:
+            dq.overall_status = "failed"
+        elif quality.sec_verified and dq.completeness_pct >= 80 and dq.recheck_count == 0:
+            dq.overall_status = "verified"
+        elif dq.completeness_pct >= 50:
+            dq.overall_status = "recheck"
+        else:
+            dq.overall_status = "insufficient"
+
+    # P0-2: Explicitly separate Data Completeness (%) vs Hard Screening Coverage (%)
+    dq.screen_coverage_pct = lawrence.screen_coverage_pct
+    dq.screen_covered_count = lawrence.screen_covered_count
+    dq.screen_total_count = lawrence.total_hard_rules
+    dq.screen_missing_fields = [f["label"] for f in lawrence.pending_missing_fields]
+
+    # Feature 3: Fundamental Red Flags (review-only, NEVER modifies score weights)
+    red_flags = detect_fundamental_red_flags(stock)
+    comp_key = canonical_company_key(stock)
 
     data = stock.model_dump()
     if data.get("roic") is None:
         data["roic"] = quality.roic
     data["quality"] = quality
     data["data_quality"] = dq
-    return StockAnalysis(**data, score=score, valuation=valuation, lawrence=lawrence)
+    return StockAnalysis(
+        **data,
+        score=score,
+        valuation=valuation,
+        lawrence=lawrence,
+        red_flags=red_flags,
+        red_flag_count=len(red_flags),
+        company_group_key=comp_key,
+    )
 
 
 def _analyze_universe(revision_window: str = "30d") -> List[StockAnalysis]:
@@ -243,6 +315,23 @@ PRESET_STRATEGIES: List[Dict[str, Any]] = [
 ]
 
 
+def _resolve_git_commit_sha() -> str:
+    env_sha = (os.getenv("RENDER_GIT_COMMIT") or os.getenv("GIT_COMMIT_SHA") or "").strip()
+    if env_sha:
+        return env_sha[:12]
+    try:
+        import subprocess
+        out = subprocess.check_output(
+            ["git", "rev-parse", "--short=12", "HEAD"],
+            cwd=str(Path(__file__).resolve().parent.parent),
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+        )
+        return out.decode("utf-8", errors="ignore").strip() or "unknown"
+    except Exception:
+        return "unknown"
+
+
 @app.get("/api/health")
 def health() -> Dict[str, Any]:
     u = get_universe()
@@ -253,7 +342,8 @@ def health() -> Dict[str, Any]:
     live_c = sum(1 for s in u if not s.is_seed_template and s.price is not None)
     return {
         "status": "ok",
-        "version": "2.3.0",
+        "version": "2.4.0",
+        "git_commit_sha": _resolve_git_commit_sha(),
         "universe_size": len(u),
         "registered_universe_count": len(reg),
         "live_stock_count": live_c,
@@ -361,7 +451,7 @@ def run_screener(flt: ScreenerFilter) -> Dict[str, Any]:
     live_count = sum(1 for x in analyzed if not x.is_seed_template)
     sec_count = sum(1 for x in analyzed if x.quality.sec_verified)
     lawrence_eligible_count = sum(1 for x in analyzed if x.lawrence.eligible)
-    pending_one_count = sum(1 for x in analyzed if x.lawrence.status_bucket == "待補 1 項")
+    pending_one_count = sum(1 for x in analyzed if x.lawrence.status_bucket == "待核實 1 項")
     return {
         "total_universe": len(analyzed),
         "live_count": live_count,
@@ -545,17 +635,57 @@ def compare_stocks(tickers: str = Query(...)) -> Dict[str, Any]:
 # =========================================================
 # GICS INDUSTRY TOP 10 RANKINGS (Part 8)
 # =========================================================
+def _get_preferred_share_classes() -> Dict[str, str]:
+    raw = get_meta("preferred_share_classes")
+    if not raw:
+        return {}
+    try:
+        val = json.loads(raw)
+        return val if isinstance(val, dict) else {}
+    except Exception:
+        return {}
+
+
+def _build_prev_primary_map(analyzed: List[StockAnalysis], prev_snaps: Dict[str, Dict[str, Any]]) -> Dict[str, str]:
+    """Map company_group_key -> previous cycle's primary ticker (for P0-3 representative continuity)."""
+    out: Dict[str, str] = {}
+    if not prev_snaps:
+        return out
+    by_ticker = {x.ticker: x for x in analyzed}
+    for t, snap in prev_snaps.items():
+        if t in by_ticker and snap.get("eligible"):
+            ck = canonical_company_key(by_ticker[t])
+            if ck not in out:
+                out[ck] = t
+    return out
+
+
+@app.post("/api/company-primary-class")
+def api_set_company_primary_class(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Allow user to designate preferred representative share class for a multi-class company."""
+    company_key = str(payload.get("company_key") or "").strip()
+    ticker = _normalize_symbol(str(payload.get("ticker") or ""))
+    if not company_key or not ticker:
+        raise HTTPException(status_code=400, detail="必須提供 company_key 與 ticker")
+    prefs = _get_preferred_share_classes()
+    prefs[company_key] = ticker
+    set_meta("preferred_share_classes", json.dumps(prefs, ensure_ascii=False))
+    return {"saved": True, "company_key": company_key, "primary_ticker": ticker, "preferred_share_classes": prefs}
+
+
 @app.get("/api/industry-rankings")
 def get_industry_rankings(revision_window: str = Query("30d")) -> Dict[str, Any]:
     analyzed = _analyze_universe(revision_window=revision_window)
     cycles = list_biweekly_cycles()
     prev_snaps = load_cycle_snapshots(cycles[0]["cycle_id"]) if cycles else {}
+    user_prefs = _get_preferred_share_classes()
+    prev_primary_map = _build_prev_primary_map(analyzed, prev_snaps)
 
-    # Compute "if this missing field is filled, how many stocks complete 8/8 screening" impact
+    # Compute "if this truly retryable missing field is filled, how many stocks need verification" impact
     unlock_counts: Dict[str, Dict[str, Any]] = {}
     for x in analyzed:
-        if x.lawrence.failed_count == 0 and x.lawrence.insufficient_count == 1 and x.lawrence.pending_missing_fields:
-            f_info = x.lawrence.pending_missing_fields[0]
+        if x.lawrence.failed_count == 0 and x.lawrence.not_meaningful_count == 0 and x.lawrence.insufficient_count == 1 and x.lawrence.retryable_missing_fields:
+            f_info = x.lawrence.retryable_missing_fields[0]
             fk = f_info["field"]
             entry = unlock_counts.setdefault(fk, {"field": fk, "label": f_info["label"], "count": 0, "tickers": []})
             entry["count"] += 1
@@ -563,17 +693,33 @@ def get_industry_rankings(revision_window: str = Query("30d")) -> Dict[str, Any]
     unlock_impact = sorted(unlock_counts.values(), key=lambda z: -z["count"])
 
     sectors_out: List[Dict[str, Any]] = []
+    all_dedup_notes: List[Dict[str, Any]] = []
     for gics in GICS_SECTORS:
-        group = [x for x in analyzed if x.gics_sector == gics]
+        raw_group = [x for x in analyzed if x.gics_sector == gics]
+        # P0-3: Deduplicate same company across share classes (user pref > prior cycle > alphabetical)
+        group, merged_map, sec_dedups, group_meta = deduplicate_company_rankings(
+            raw_group,
+            user_preferred=user_prefs,
+            prev_primary_by_company=prev_primary_map,
+        )
+        all_dedup_notes.extend(sec_dedups)
+
         eligible = sorted([x for x in group if x.lawrence.eligible], key=lambda x: x.lawrence.total_score, reverse=True)
-        pending_one = sorted([x for x in group if x.lawrence.status_bucket == "待補 1 項"], key=lambda x: x.lawrence.total_score, reverse=True)
+        turnaround_watch = sorted([x for x in group if x.lawrence.status_bucket == "Turnaround 觀察（待覆核）"], key=lambda x: x.lawrence.total_score, reverse=True)
+        pending_one = sorted([x for x in group if x.lawrence.status_bucket == "待核實 1 項"], key=lambda x: x.lawrence.total_score, reverse=True)
         candidates = sorted([x for x in group if x.lawrence.status_bucket == "候選觀察名單"], key=lambda x: x.lawrence.total_score, reverse=True)
         failed = sorted([x for x in group if x.lawrence.status_bucket == "未通過初篩"], key=lambda x: x.lawrence.total_score, reverse=True)
         insuff = sorted([x for x in group if x.lawrence.status_bucket == "資料不足"], key=lambda x: x.data_quality.completeness_pct, reverse=True)
         recheck = [x for x in group if x.data_quality.overall_status in ("recheck", "discrepancy", "failed")]
 
         def to_row(x: StockAnalysis, rank: Optional[int]) -> Dict[str, Any]:
+            # Match previous snapshot by primary ticker OR sibling share class so class switch != NEW/OUT
             prev = prev_snaps.get(x.ticker)
+            if not prev:
+                for sib in merged_map.get(x.ticker, []):
+                    if sib in prev_snaps:
+                        prev = prev_snaps[sib]
+                        break
             prev_rank = prev.get("sector_rank") if (prev and prev.get("eligible")) else None
             rank_change = (prev_rank - rank) if (prev_rank is not None and rank is not None) else None
             if rank is not None:
@@ -588,18 +734,24 @@ def get_industry_rankings(revision_window: str = Query("30d")) -> Dict[str, Any]
                 else:
                     rank_status = "持平"
             else:
-                # Only emit OUT when comparing against a valid completed prior cycle and current data isn't a sync failure
                 if prev_rank is not None and x.data_quality.overall_status != "failed" and x.lawrence.failed_count > 0:
                     rank_status = "OUT"
+                elif prev_rank is not None and (x.data_quality.overall_status == "failed" or x.lawrence.insufficient_count > 0):
+                    rank_status = "待核對"
                 else:
                     rank_status = "—"
             dims = {d.key: (None if d.unrated else d.earned_points) for d in x.lawrence.dimensions}
+            gm = group_meta.get(x.ticker, {})
             return {
                 "rank": rank,
                 "prev_rank": prev_rank,
                 "rank_change": rank_change,
                 "rank_status": rank_status,
                 "ticker": x.ticker,
+                "company_key": gm.get("company_key") or canonical_company_key(x),
+                "selection_basis": gm.get("selection_basis", "單一股類"),
+                "share_classes": gm.get("share_classes", []),
+                "merged_tickers": merged_map.get(x.ticker, []),
                 "name": x.name,
                 "zh_name": x.zh_name,
                 "source_sector": x.source_sector,
@@ -614,12 +766,27 @@ def get_industry_rankings(revision_window: str = Query("30d")) -> Dict[str, Any]
                 "lawrence_score": x.lawrence.total_score,
                 "lawrence_max_available": x.lawrence.max_available_score,
                 "lawrence_covered_pct": x.lawrence.covered_weight_pct,
+                "lawrence_missing_weight_label": x.lawrence.missing_weight_label,
+                "lawrence_coverage_group": x.lawrence.coverage_group,
+                "is_draft_rank": x.lawrence.is_draft_rank,
                 "lawrence_grade": x.lawrence.grade,
                 "passed_count": x.lawrence.passed_count,
                 "failed_count": x.lawrence.failed_count,
+                "not_meaningful_count": x.lawrence.not_meaningful_count,
                 "insufficient_count": x.lawrence.insufficient_count,
-                "passed_rules": f"{x.lawrence.passed_count}通/{x.lawrence.failed_count}未達/{x.lawrence.insufficient_count}缺",
+                "turnaround_count": x.lawrence.turnaround_count,
+                "is_turnaround": x.lawrence.is_turnaround,
+                "screen_coverage_pct": x.lawrence.screen_coverage_pct,
+                "screen_covered_count": x.lawrence.screen_covered_count,
+                "passed_rules": (
+                    f"{x.lawrence.passed_count}通/{x.lawrence.failed_count}未達/{x.lawrence.not_meaningful_count}N/M/{x.lawrence.insufficient_count}缺"
+                    if x.lawrence.not_meaningful_count > 0
+                    else f"{x.lawrence.passed_count}通/{x.lawrence.failed_count}未達/{x.lawrence.insufficient_count}缺"
+                ),
                 "pending_missing_fields": x.lawrence.pending_missing_fields,
+                "retryable_missing_fields": x.lawrence.retryable_missing_fields,
+                "turnaround_fields": x.lawrence.turnaround_fields,
+                "not_meaningful_fields": x.lawrence.not_meaningful_fields,
                 "failed_labels": x.lawrence.failed_labels,
                 "status_bucket": x.lawrence.status_bucket,
                 "growth_score": dims.get("growth"),
@@ -632,6 +799,8 @@ def get_industry_rankings(revision_window: str = Query("30d")) -> Dict[str, Any]
                 "margin_of_safety": x.valuation.margin_of_safety_pct,
                 "completeness_pct": x.data_quality.completeness_pct,
                 "quality_status": x.data_quality.overall_status,
+                "red_flag_count": x.red_flag_count,
+                "red_flags": [rf.model_dump() for rf in x.red_flags],
                 "updated_at": x.updated_at,
             }
 
@@ -641,9 +810,12 @@ def get_industry_rankings(revision_window: str = Query("30d")) -> Dict[str, Any]
                 "sector": gics,
                 "label": GICS_ZH.get(gics, gics),
                 "total_in_sector": len(group),
+                "raw_ticker_count": len(raw_group),
                 "eligible_count": len(eligible),
+                "turnaround_count": len(turnaround_watch),
                 "pending_one_count": len(pending_one),
                 "top10": top10,
+                "turnaround_watch": [to_row(x, None) for x in turnaround_watch],
                 "pending_one": [to_row(x, None) for x in pending_one],
                 "candidates": [to_row(x, None) for x in candidates],
                 "failed_screening": [to_row(x, None) for x in failed],
@@ -652,9 +824,12 @@ def get_industry_rankings(revision_window: str = Query("30d")) -> Dict[str, Any]
             }
         )
 
+    unique_count = sum(s["total_in_sector"] for s in sectors_out)
     return {
-        "universe_scope_note": f"目前研究股票池共 {len(analyzed)} 檔美股（非全美股市場排名）；僅通過全部 8/8 項 Lawrence 硬性初篩者進入正式 Top 10，絕不降低標準填滿 10 檔。",
+        "universe_scope_note": f"目前研究股票池共 {len(analyzed)} 檔（同公司去重後 {unique_count} 間獨立公司）；同一公司僅佔 1 個排名，僅通過全部 8/8 項 Lawrence 硬性初篩者進入正式 Top 10。",
         "total_universe": len(analyzed),
+        "unique_company_count": unique_count,
+        "deduplicated_duplicates": all_dedup_notes,
         "revision_window": revision_window,
         "sync_state": get_sync_state(),
         "unlock_impact": unlock_impact,
@@ -689,6 +864,12 @@ def get_data_quality_center() -> Dict[str, Any]:
                 "sec_verified": x.quality.sec_verified,
                 "sec_latest_fy": x.quality.sec_latest_fy,
                 "completeness_pct": dq.completeness_pct,
+                "screen_coverage_pct": dq.screen_coverage_pct,
+                "screen_covered_count": dq.screen_covered_count,
+                "screen_total_count": dq.screen_total_count,
+                "screen_missing_fields": dq.screen_missing_fields,
+                "is_turnaround": x.lawrence.is_turnaround,
+                "fcf_basis": x.cash_flow_detail.fcf_basis if x.cash_flow_detail else "年度標準 FCF (OCF − CapEx)",
                 "overall_status": st,
                 "discrepancies": dq.discrepancies,
                 "missing_fields": dq.missing_fields,
@@ -707,13 +888,19 @@ def get_data_quality_center() -> Dict[str, Any]:
             entry["count"] += 1
             entry["tickers"].append(x.ticker)
 
-    rows.sort(key=lambda r: (r["completeness_pct"], r["ticker"]))
+    rows.sort(key=lambda r: (r["screen_coverage_pct"], r["completeness_pct"], r["ticker"]))
     avg_comp = round(sum(r["completeness_pct"] for r in rows) / max(1, len(rows)), 1)
+    avg_screen_cov = round(sum(r["screen_coverage_pct"] for r in rows) / max(1, len(rows)), 1)
+    turnaround_cnt = sum(1 for r in rows if r["is_turnaround"])
     return {
         "total_universe": len(rows),
         "avg_completeness_pct": avg_comp,
+        "avg_screen_coverage_pct": avg_screen_cov,
+        "turnaround_count": turnaround_cnt,
         "status_counts": status_counts,
         "unlock_impact": sorted(unlock_counts.values(), key=lambda z: -z["count"]),
+        "storage": get_storage_info(),
+        "table_row_counts": get_table_row_counts(),
         "sync_state": get_sync_state(),
         "items": rows,
     }
@@ -739,18 +926,38 @@ def get_biweekly_dashboard() -> Dict[str, Any]:
         next_date = (now + timedelta(days=14)).strftime("%Y-%m-%d")
         prev_snaps = {}
 
-    completed = sum(1 for x in analyzed if notes.get(x.ticker, {}).get("status") == "已完成")
-    in_prog = sum(1 for x in analyzed if notes.get(x.ticker, {}).get("status") == "評估中")
-    needs_review = sum(1 for x in analyzed if notes.get(x.ticker, {}).get("status") == "需覆核")
+    user_prefs = _get_preferred_share_classes()
+    prev_primary_map = _build_prev_primary_map(analyzed, prev_snaps)
+    deduped_all, _, _, _ = deduplicate_company_rankings(
+        analyzed,
+        user_preferred=user_prefs,
+        prev_primary_by_company=prev_primary_map,
+    )
+
+    completed = sum(1 for x in deduped_all if notes.get(x.ticker, {}).get("status") == "已完成")
+    in_prog = sum(1 for x in deduped_all if notes.get(x.ticker, {}).get("status") == "評估中")
+    needs_review = sum(1 for x in deduped_all if notes.get(x.ticker, {}).get("status") == "需覆核")
+    eligible_companies = [x for x in deduped_all if x.lawrence.eligible]
+    eligible_reviewed = sum(1 for x in eligible_companies if notes.get(x.ticker, {}).get("status") == "已完成")
+    screened_complete = sum(1 for x in analyzed if x.lawrence.insufficient_count == 0)
     avg_comp = round(sum(x.data_quality.completeness_pct for x in analyzed) / max(1, len(analyzed)), 1)
 
     sector_summary = []
     unfinished_sectors = []
     for gics in GICS_SECTORS:
-        grp = [x for x in analyzed if x.gics_sector == gics]
+        grp = [x for x in deduped_all if x.gics_sector == gics]
         elig = [x for x in grp if x.lawrence.eligible]
-        done_c = sum(1 for x in grp if notes.get(x.ticker, {}).get("status") == "已完成")
-        if len(grp) == 0 or done_c < len(grp):
+        done_elig = sum(1 for x in elig if notes.get(x.ticker, {}).get("status") == "已完成")
+        done_all = sum(1 for x in grp if notes.get(x.ticker, {}).get("status") == "已完成")
+        all_screened = all(x.lawrence.insufficient_count == 0 for x in grp) if grp else False
+        if len(elig) == 0 and all_screened:
+            sec_status_label = "今輪無合資格公司"
+        elif len(elig) == 0:
+            sec_status_label = "初篩尚有缺項"
+        elif done_elig >= len(elig):
+            sec_status_label = "合資格已覆核完成"
+        else:
+            sec_status_label = f"待覆核 {len(elig) - done_elig}/{len(elig)} 間合資格公司"
             unfinished_sectors.append(GICS_ZH.get(gics, gics))
         sector_summary.append(
             {
@@ -758,7 +965,10 @@ def get_biweekly_dashboard() -> Dict[str, Any]:
                 "label": GICS_ZH.get(gics, gics),
                 "total": len(grp),
                 "eligible": len(elig),
-                "completed": done_c,
+                "completed": done_all,
+                "eligible_reviewed": done_elig,
+                "all_screened": all_screened,
+                "status_label": sec_status_label,
             }
         )
 
@@ -820,10 +1030,29 @@ def get_biweekly_dashboard() -> Dict[str, Any]:
         for x in sorted(analyzed, key=lambda i: (not i.lawrence.eligible, -i.lawrence.total_score))
     ]
 
+    baseline_cycle = cycles[1] if len(cycles) >= 2 else (cycles[0] if cycles else None)
+    changes_payload = compute_fundamental_changes(analyzed, prev_snaps, baseline_cycle=baseline_cycle)
+    red_flag_stocks = [
+        {
+            "ticker": x.ticker,
+            "name": x.zh_name or x.name,
+            "gics_sector": x.gics_sector,
+            "sector_label": GICS_ZH.get(x.gics_sector, x.gics_sector),
+            "lawrence_score": x.lawrence.total_score,
+            "red_flag_count": x.red_flag_count,
+            "red_flags": [rf.model_dump() for rf in x.red_flags],
+        }
+        for x in sorted([i for i in analyzed if i.red_flag_count > 0], key=lambda z: (-z.red_flag_count, z.ticker))
+    ]
+
     return {
         "start_date": start_date,
         "next_date": next_date,
         "total_universe": len(analyzed),
+        "unique_company_count": len(deduped_all),
+        "screened_complete_count": screened_complete,
+        "eligible_company_count": len(eligible_companies),
+        "eligible_reviewed_count": eligible_reviewed,
         "completed_count": completed,
         "in_progress_count": in_prog,
         "needs_review_count": needs_review,
@@ -834,6 +1063,9 @@ def get_biweekly_dashboard() -> Dict[str, Any]:
         "dropped_out": dropped_out,
         "upward_revisions": up_revs,
         "downward_revisions": down_revs,
+        "fundamental_changes": changes_payload,
+        "red_flag_stocks": red_flag_stocks[:20],
+        "red_flag_total_stocks": len(red_flag_stocks),
         "next_priority": next_priority,
         "cycles": cycles,
         "items": research_items,
@@ -842,12 +1074,157 @@ def get_biweekly_dashboard() -> Dict[str, Any]:
     }
 
 
+@app.get("/api/fundamental-changes")
+def api_fundamental_changes(cycle_id: Optional[str] = Query(default=None)) -> Dict[str, Any]:
+    """Feature 2: Fundamental Change Monitor comparing current universe vs prior biweekly cycle."""
+    analyzed = _analyze_universe()
+    cycles = list_biweekly_cycles()
+    baseline = None
+    cid = cycle_id.strip() if isinstance(cycle_id, str) else ""
+    if cid:
+        baseline = next((c for c in cycles if c["cycle_id"] == cid), None)
+    elif len(cycles) >= 2:
+        baseline = cycles[1]
+    elif cycles:
+        baseline = cycles[0]
+    prev_snaps = load_cycle_snapshots(baseline["cycle_id"]) if baseline else {}
+    res = compute_fundamental_changes(analyzed, prev_snaps, baseline_cycle=baseline)
+    res["available_cycles"] = cycles
+    return res
+
+
+@app.get("/api/red-flags")
+def api_fundamental_red_flags() -> Dict[str, Any]:
+    """Feature 3: Fundamental Red Flags across universe (review-only, never alters scoring weights)."""
+    analyzed = _analyze_universe()
+    deduped, merged_map, _, _ = deduplicate_company_rankings(analyzed, user_preferred=_get_preferred_share_classes())
+    by_type: Dict[str, int] = {}
+    flagged: List[Dict[str, Any]] = []
+    for x in deduped:
+        if x.red_flag_count <= 0:
+            continue
+        for rf in x.red_flags:
+            by_type[rf.label] = by_type.get(rf.label, 0) + 1
+        flagged.append(
+            {
+                "ticker": x.ticker,
+                "name": x.zh_name or x.name,
+                "gics_sector": x.gics_sector,
+                "sector_label": GICS_ZH.get(x.gics_sector, x.gics_sector),
+                "lawrence_score": x.lawrence.total_score,
+                "alphalens_score": x.score.total,
+                "status_bucket": x.lawrence.status_bucket,
+                "red_flag_count": x.red_flag_count,
+                "high_severity_count": sum(1 for f in x.red_flags if f.severity == "high"),
+                "red_flags": [rf.model_dump() for rf in x.red_flags],
+                "merged_tickers": merged_map.get(x.ticker, []),
+            }
+        )
+    flagged.sort(key=lambda r: (-r["high_severity_count"], -r["red_flag_count"], r["ticker"]))
+    return {
+        "total_unique_companies": len(deduped),
+        "flagged_count": len(flagged),
+        "counts_by_type": by_type,
+        "note": "所有基本面警報僅供研究員覆核，絕不擅自改動原有 AlphaLens / Lawrence 評分權重。",
+        "items": flagged,
+    }
+
+
+@app.get("/api/biweekly/report")
+def api_biweekly_report() -> Dict[str, Any]:
+    """Feature 4: One-Click Biweekly Research Report (JSON)."""
+    analyzed = _analyze_universe()
+    rankings = get_industry_rankings("30d")
+    cycles = list_biweekly_cycles()
+    baseline = cycles[1] if len(cycles) >= 2 else (cycles[0] if cycles else None)
+    prev_snaps = load_cycle_snapshots(baseline["cycle_id"]) if baseline else {}
+    changes = compute_fundamental_changes(analyzed, prev_snaps, baseline_cycle=baseline)
+    notes = list_all_research_notes()
+    ai_sugs = list_all_ai_suggestions()
+    report = build_biweekly_research_report(analyzed, rankings, changes, notes, ai_sugs)
+    report["markdown"] = render_biweekly_report_markdown(report)
+    return report
+
+
+@app.get("/api/biweekly/report/export")
+def api_export_biweekly_report(format: str = Query("markdown", description="markdown or json")) -> Response:
+    """Feature 4: One-Click Downloadable Biweekly Research Report (.md or .json)."""
+    report = api_biweekly_report()
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d")
+    if format == "json":
+        return Response(
+            content=json.dumps(report, ensure_ascii=False, indent=2),
+            media_type="application/json; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="alphalens_biweekly_report_{stamp}.json"'},
+        )
+    md = report.get("markdown") or render_biweekly_report_markdown(report)
+    return Response(
+        content=md.encode("utf-8"),
+        media_type="text/markdown; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="alphalens_biweekly_report_{stamp}.md"'},
+    )
+
+
+# =========================================================
+# P0-4: PERSISTENT STORAGE VERIFICATION & FULL BACKUP / RESTORE
+# =========================================================
+@app.get("/api/storage/status")
+def api_storage_status() -> Dict[str, Any]:
+    return {
+        "storage": get_storage_info(),
+        "table_row_counts": get_table_row_counts(),
+        "sync_state": get_sync_state(),
+        "checked_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+@app.post("/api/storage/verify-roundtrip")
+def api_storage_verify_roundtrip() -> Dict[str, Any]:
+    """Run live non-destructive persistence + backup/restore roundtrip verification."""
+    return verify_persistence_roundtrip()
+
+
+@app.get("/api/backup/full")
+def api_export_full_backup(download: bool = Query(False)) -> Response:
+    backup = export_full_db_backup(include_private=False)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    headers = {}
+    if download:
+        headers["Content-Disposition"] = f'attachment; filename="alphalens_full_db_backup_{stamp}.json"'
+    return Response(
+        content=json.dumps(backup, ensure_ascii=False, indent=2),
+        media_type="application/json; charset=utf-8",
+        headers=headers,
+    )
+
+
+@app.post("/api/backup/restore")
+def api_restore_full_backup(payload: Dict[str, Any]) -> Dict[str, Any]:
+    backup = payload.get("backup") if isinstance(payload.get("backup"), dict) else payload
+    mode = str(payload.get("mode") or "merge").strip().lower()
+    if mode not in ("merge", "replace"):
+        mode = "merge"
+    try:
+        counts = restore_full_db_backup(backup, mode=mode)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    _bump_data_version()
+    return {
+        "restored": True,
+        "mode": mode,
+        "restored_counts": counts,
+        "table_row_counts": get_table_row_counts(),
+    }
+
+
 @app.post("/api/biweekly/snapshot")
-def create_biweekly_snapshot() -> Dict[str, Any]:
+def create_biweekly_snapshot(payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    body = payload or {}
+    force_new = bool(body.get("force_new", False))
     rankings = get_industry_rankings("30d")
     rows = []
     for sec in rankings["sectors"]:
-        for r in sec["top10"] + sec.get("pending_one", []) + sec["candidates"] + sec["failed_screening"] + sec["insufficient_data"]:
+        for r in sec["top10"] + sec.get("turnaround_watch", []) + sec.get("pending_one", []) + sec["candidates"] + sec["failed_screening"] + sec["insufficient_data"]:
             rows.append(
                 {
                     "ticker": r["ticker"],
@@ -866,13 +1243,33 @@ def create_biweekly_snapshot() -> Dict[str, Any]:
                     "completeness_pct": r["completeness_pct"],
                 }
             )
+    # P1-D Idempotency guard: within the same 14-day biweekly cycle window (start_date <= today < next_date),
+    # cross-day retries AND post-data-sync retries MUST NOT accidentally create duplicate sealed cycles
+    # unless the user explicitly passes force_new=True.
+    as_of_date = str(body.get("as_of_date") or "").strip() or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    curr_dv = str(get_meta("data_version") or "0")
+    existing_cycles = list_biweekly_cycles()
+    if not force_new and existing_cycles:
+        latest = existing_cycles[0]
+        c_start = str(latest.get("start_date") or "")
+        c_next = str(latest.get("next_date") or "")
+        if c_start and c_next and (c_start <= as_of_date < c_next):
+            return {
+                **latest,
+                "already_sealed": True,
+                "note": f"目前日期 ({as_of_date}) 仍在已封存雙週週期內 ({c_start} 至 {c_next})，即使跨日或資料更新亦不重複封存；如需強制開新週期請明確傳入 force_new=true",
+            }
+
+    custom_cid = f"CYCLE-{as_of_date.replace('-', '')}-{datetime.now(timezone.utc).strftime('%H%M%S')}" if body.get("as_of_date") else None
     saved = save_biweekly_cycle(
         rows=rows,
         alphalens_version=ALPHALENS_SCORE_VERSION,
         lawrence_version=LAWRENCE_VERSION,
         weights={"alphalens": PILLAR_WEIGHTS, "lawrence": LAWRENCE_CONFIG},
+        cycle_id=custom_cid,
     )
-    return saved
+    set_meta("last_sealed_data_version", curr_dv)
+    return {**saved, "already_sealed": False}
 
 
 @app.patch("/api/research/{ticker}")
@@ -1055,9 +1452,18 @@ def api_sync_consensus_snapshots(
 # P2: EVIDENCE-BASED AI FUNDAMENTAL RESEARCH ASSISTANT
 # =========================================================
 @app.post("/api/research/{ticker}/ai-assist")
-def api_ai_research_assist(ticker: str) -> Dict[str, Any]:
-    """Generate evidence-backed Catalysts & Moat AI suggestion (saved as 'suggested', NEVER auto-ranked)."""
+def api_ai_research_assist(ticker: str, force: bool = Query(False)) -> Dict[str, Any]:
+    """Generate evidence-backed Catalysts & Moat AI suggestion (reuses unexpired <7d suggestion unless force=True)."""
     sym = _normalize_symbol(ticker)
+    if not force:
+        existing = get_ai_suggestion(sym)
+        if existing and existing.get("status") == "suggested" and existing.get("generated_at"):
+            try:
+                gen_dt = datetime.fromisoformat(existing["generated_at"].replace("Z", "+00:00"))
+                if (datetime.now(timezone.utc) - gen_dt).days < 7:
+                    return {**existing, "reused": True}
+            except Exception:
+                pass
     try:
         stock = get_stock(sym, refresh=False)
     except ValueError as exc:
@@ -1067,19 +1473,25 @@ def api_ai_research_assist(ticker: str) -> Dict[str, Any]:
     analysis = _analyze(stock, sector_medians=medians.get(sec), research_note=get_research_note(sym))
     suggestion = generate_ai_research_suggestion(analysis)
     saved = save_ai_suggestion(sym, suggestion.model_dump())
-    return saved
+    return {**saved, "reused": False}
 
 
 @app.post("/api/research/{ticker}/ai-confirm")
 def api_ai_research_confirm(ticker: str, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """Explicit user confirmation: commits AI suggestion (or user-adjusted values) into official research_notes."""
+    """Explicit user confirmation: commits AI suggestion (or user-adjusted values) into official research_notes with audit trail."""
     sym = _normalize_symbol(ticker)
     sug = get_ai_suggestion(sym)
     if not sug:
         raise HTTPException(status_code=404, detail="找不到此標的的 AI 研究建議，請先產生建議")
+    prev_note = get_research_note(sym)
     body = payload or {}
     cat_score = body.get("catalyst_score", sug.get("suggested_catalyst_score"))
     moat_score = body.get("moat_score", sug.get("suggested_moat_score"))
+    modified = (
+        ("catalyst_score" in body and body.get("catalyst_score") != sug.get("suggested_catalyst_score"))
+        or ("moat_score" in body and body.get("moat_score") != sug.get("suggested_moat_score"))
+    )
+    confirmed_source = "user_modified_ai" if modified else "user_adopted_ai"
     cat_note = body.get("catalyst_note", f"[已確認 AI 建議] {sug.get('catalyst_rationale', '')}")
     moat_note = body.get("moat_note", f"[已確認 AI 建議] {sug.get('moat_rationale', '')}")
     note = upsert_research_note(
@@ -1090,7 +1502,14 @@ def api_ai_research_confirm(ticker: str, payload: Optional[Dict[str, Any]] = Non
         moat_score=float(moat_score) if moat_score is not None else None,
         moat_note=str(moat_note),
     )
-    updated_sug = update_ai_suggestion_status(sym, "confirmed")
+    # Record prior values, confirmation timestamp, and source on suggestion audit record
+    sug_updated = dict(sug)
+    sug_updated["status"] = "confirmed"
+    sug_updated["confirmed_at"] = datetime.now(timezone.utc).isoformat()
+    sug_updated["confirmed_source"] = confirmed_source
+    sug_updated["prev_catalyst_score"] = prev_note.get("catalyst_score")
+    sug_updated["prev_moat_score"] = prev_note.get("moat_score")
+    updated_sug = save_ai_suggestion(sym, sug_updated)
     _bump_data_version()
     return {"research_note": note, "ai_suggestion": updated_sug}
 

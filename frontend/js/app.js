@@ -428,7 +428,7 @@ function renderScreenerView() {
   }
   const avgAlpha = items.length ? items.reduce((s, x) => s + x.score.total, 0) / items.length : 0;
   const lawElig = items.filter((x) => x.lawrence.eligible).length;
-  const pendingOneCnt = items.filter((x) => x.lawrence.status_bucket === "待補 1 項").length;
+  const pendingOneCnt = items.filter((x) => x.lawrence.status_bucket === "待核實 1 項").length;
   const sortArrow = (key) => (state.filters.sort_by === key ? (state.filters.sort_dir === "desc" ? " ↓" : " ↑") : "");
 
   main.innerHTML = `
@@ -466,7 +466,7 @@ function renderScreenerView() {
       <div class="kpi-card">
         <span class="kpi-label">Lawrence 8/8 正式合資格</span>
         <span class="kpi-value mono pos">${lawElig} 檔</span>
-        <span class="kpi-note">全池合資格 ${data.lawrence_eligible_count || 0} 檔${pendingOneCnt ? ` · 待補 1 項 ${pendingOneCnt} 檔` : ""}</span>
+        <span class="kpi-note">全池合資格 ${data.lawrence_eligible_count || 0} 檔${pendingOneCnt ? ` · 待核實 1 項 ${pendingOneCnt} 檔` : ""}</span>
       </div>
       <div class="kpi-card">
         <span class="kpi-label">SEC EDGAR 官方財報驗證</span>
@@ -603,7 +603,7 @@ function renderScreenerView() {
             <th class="right sortable" data-sort="debt_to_equity">D/E${sortArrow("debt_to_equity")}</th>
             <th class="right sortable" data-sort="eps_rev_30d">EPS 30日修正${sortArrow("eps_rev_30d")}</th>
             <th class="right sortable" data-sort="upside_pct">合理價 / 空間${sortArrow("upside_pct")}</th>
-            <th class="center">完整度</th>
+            <th class="center">資料完整度 / 初篩覆蓋</th>
             <th class="center">自選</th>
             <th class="center">比較</th>
           </tr>
@@ -651,8 +651,9 @@ function renderScreenerView() {
                         </td>
                         <td class="center">
                           <div class="mono" style="font-weight:800">${lw.total_score.toFixed(1)}<span style="font-size:10px;color:var(--text-muted)">/${lw.max_available_score.toFixed(0)}</span></div>
-                          <div style="font-size:10px;color:var(--text-muted)">覆蓋 ${lw.covered_weight_pct ?? lw.max_available_score}%</div>
-                          <span class="val-tag ${lw.eligible ? "val-cheap" : lw.status_bucket === "待補 1 項" || lw.status_bucket === "候選觀察名單" ? "val-fair" : "val-muted"}" style="font-size:10px" title="通過 ${lw.passed_count} · 明確不達標 ${lw.failed_count} · 缺資料 ${lw.insufficient_count}">${lw.passed_count}通/${lw.failed_count}未達/${lw.insufficient_count}缺 · ${escapeHtml(lw.status_bucket)}</span>
+                          <div style="font-size:10px;color:var(--text-muted)">權重覆蓋 ${lw.covered_weight_pct ?? lw.max_available_score}%</div>
+                          <span class="val-tag ${lw.eligible ? "val-cheap" : lw.is_turnaround || lw.status_bucket === "待核實 1 項" || lw.status_bucket === "候選觀察名單" ? "val-fair" : "val-muted"}" style="font-size:10px" title="通過 ${lw.passed_count} · 虧轉盈 ${lw.turnaround_count || 0} · 未達 ${lw.failed_count} · 缺 ${lw.insufficient_count}">${lw.passed_count}通${lw.turnaround_count ? `/${lw.turnaround_count}轉盈` : ""}/${lw.failed_count}未達/${lw.insufficient_count}缺 · ${escapeHtml(lw.status_bucket)}</span>
+                          ${s.red_flag_count > 0 ? `<div style="margin-top:2px"><span class="val-tag val-expensive" style="font-size:10px" title="${escapeHtml((s.red_flags || []).map((f) => f.label).join("、"))}">🚩 ${s.red_flag_count} 警報</span></div>` : ""}
                         </td>
                         <td class="right mono ${(s.revenue_growth || 0) > 15 ? "pos" : (s.revenue_growth || 0) < 0 ? "neg" : ""}">${fmtPct(s.revenue_growth, true, 2, "資料不足")}</td>
                         <td class="right mono ${(roic3y || 0) >= 15 ? "pos" : ""}">${fmtPct(roic3y, false, 1, "資料不足")}</td>
@@ -665,7 +666,10 @@ function renderScreenerView() {
                             <span class="val-tag ${valStatusClass(s.valuation.status)}">${escapeHtml(s.valuation.status)}</span>
                           </div>
                         </td>
-                        <td class="center mono">${s.data_quality?.completeness_pct?.toFixed(0) ?? "—"}%</td>
+                        <td class="center mono">
+                          <div>資料 ${s.data_quality?.completeness_pct?.toFixed(0) ?? "—"}%</div>
+                          <div style="font-size:10px;color:${(s.data_quality?.screen_coverage_pct ?? lw.screen_coverage_pct ?? 0) >= 100 ? "var(--green)" : "var(--amber)"}">初篩 ${lw.screen_covered_count ?? (8 - lw.insufficient_count)}/8 (${(s.data_quality?.screen_coverage_pct ?? lw.screen_coverage_pct ?? 0).toFixed(0)}%)</div>
+                        </td>
                         <td class="center">
                           <button class="icon-action ${isWatched ? "starred" : ""}" data-watch="${escapeHtml(s.ticker)}">${isWatched ? "★" : "☆"}</button>
                         </td>
@@ -1034,10 +1038,19 @@ function renderDetailView() {
         <div class="card-header">
           <div>
             <div class="card-title">Lawrence Fundamental Score 雙週選股模型</div>
-            <div class="card-subtitle">${escapeHtml(lw.version)} · 第一階段 8 項硬性初篩 + 第二階段 100 分評分</div>
+            <div class="card-subtitle">${escapeHtml(lw.version)} · 第一階段 8 項硬性初篩（初篩覆蓋率 ${lw.screen_covered_count ?? (8 - lw.insufficient_count)}/8 · ${(lw.screen_coverage_pct ?? 0).toFixed(0)}% ｜ 一般資料完整度 ${(s.data_quality?.completeness_pct ?? 0).toFixed(0)}%）</div>
           </div>
-          <span class="val-tag ${lw.eligible ? "val-cheap" : lw.status_bucket === "待補 1 項" || lw.status_bucket === "候選觀察名單" ? "val-fair" : "val-expensive"}">${lw.passed_count}通 / ${lw.failed_count}未達 / ${lw.insufficient_count}缺 · ${escapeHtml(lw.status_bucket)}</span>
+          <span class="val-tag ${lw.eligible ? "val-cheap" : lw.is_turnaround || lw.status_bucket === "待核實 1 項" || lw.status_bucket === "候選觀察名單" ? "val-fair" : "val-expensive"}">${lw.passed_count}通${lw.turnaround_count ? ` / ${lw.turnaround_count}虧轉盈` : ""} / ${lw.failed_count}未達 / ${lw.insufficient_count}缺 · ${escapeHtml(lw.status_bucket)}</span>
         </div>
+
+        ${
+          (s.red_flags || []).length > 0
+            ? `<div class="warn-banner" style="margin-bottom:10px;border-color:var(--red);background:rgba(239,68,68,0.08)">
+                <div style="font-weight:700;color:var(--red);margin-bottom:4px">🚩 Fundamental Red Flags 基本面警報（${s.red_flags.length} 項 · 僅供覆核，絕不改動原有評分權重）</div>
+                ${s.red_flags.map((rf) => `<div style="font-size:12px;margin-top:2px">• <strong>${escapeHtml(rf.label)}</strong>：${escapeHtml(rf.detail)}</div>`).join("")}
+               </div>`
+            : ""
+        }
 
         <div style="display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;margin-bottom:10px">
           <div>
@@ -1050,9 +1063,9 @@ function renderDetailView() {
         </div>
 
         ${
-          lw.status_bucket === "待補 1 項" && lw.pending_missing_fields && lw.pending_missing_fields.length > 0
+          lw.status_bucket === "待核實 1 項" && lw.pending_missing_fields && lw.pending_missing_fields.length > 0
             ? `<div class="warn-banner" style="margin-bottom:10px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
-                <span><strong>待補 1 項即可完成 8/8 初篩：</strong>缺失「${escapeHtml(lw.pending_missing_fields[0].label)}」— ${escapeHtml(lw.pending_missing_fields[0].reason)}</span>
+                <span><strong>待核實 1 項（取回後仍須比較門檻）：</strong>缺失「${escapeHtml(lw.pending_missing_fields[0].label)}」— ${escapeHtml(lw.pending_missing_fields[0].reason)}</span>
                 <button class="btn btn-outline btn-sm" data-prov="${escapeHtml(lw.pending_missing_fields[0].field)}">檢視欄位溯源</button>
                </div>`
             : ""
@@ -1062,12 +1075,12 @@ function renderDetailView() {
           ${lw.screening_rules
             .map(
               (r) => `
-              <div class="rule-item ${r.status}" title="${escapeHtml(r.reason)}">
+              <div class="rule-item ${r.status === "not_meaningful" ? "passed" : r.status}" style="${r.status === "not_meaningful" ? "border-color:var(--amber);background:rgba(245,158,11,0.08)" : ""}" title="${escapeHtml(r.reason)}">
                 <div>
-                  <div style="font-weight:700">${r.status === "passed" ? "✓" : r.status === "failed" ? "✗" : "?"} ${escapeHtml(r.label)}</div>
+                  <div style="font-weight:700">${r.status === "passed" ? "✓" : r.status === "not_meaningful" ? (r.nm_subtype === "turnaround" ? "↻" : "⊘") : r.status === "failed" ? "✗" : "?"} ${escapeHtml(r.label)}</div>
                   <div style="font-size:11px;color:var(--text-muted)">門檻 ${escapeHtml(r.threshold)}</div>
                 </div>
-                <strong class="mono ${r.status === "passed" ? "pos" : r.status === "failed" ? "neg" : "muted"}">${escapeHtml(r.formatted_value)}</strong>
+                <strong class="mono ${r.status === "passed" ? "pos" : r.status === "not_meaningful" ? "warn" : r.status === "failed" ? "neg" : "muted"}">${escapeHtml(r.formatted_value)}</strong>
               </div>
             `
             )
@@ -1601,18 +1614,43 @@ function renderAiSuggestionBoxHTML(sug) {
       </div>
       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px">
         <div style="padding:8px 10px;border-radius:8px;background:var(--bg-card);border:1px solid var(--border)">
-          <div style="font-weight:700;margin-bottom:4px">Business Catalysts 建議：<span class="mono" style="color:var(--accent)">${sug.suggested_catalyst_score} / 10</span></div>
+          <div style="font-weight:700;margin-bottom:4px">催化因素建議 (Catalysts)：<span class="mono" style="color:var(--accent)">${sug.suggested_catalyst_score} / 10</span></div>
           <div style="color:var(--text-secondary);margin-bottom:6px">${escapeHtml(sug.catalyst_rationale)}</div>
           <ul style="padding-left:16px;margin:0 0 6px 0;font-size:11px">${renderEv(sug.catalyst_evidence)}</ul>
-          ${(sug.catalyst_risks || []).length ? `<div style="font-size:11px;color:var(--amber)"><strong>主要風險：</strong>${sug.catalyst_risks.map((r) => escapeHtml(r)).join("；")}</div>` : ""}
         </div>
         <div style="padding:8px 10px;border-radius:8px;background:var(--bg-card);border:1px solid var(--border)">
-          <div style="font-weight:700;margin-bottom:4px">Competitive Moat 建議：<span class="mono" style="color:var(--accent)">${sug.suggested_moat_score} / 10</span></div>
+          <div style="font-weight:700;margin-bottom:4px">競爭優勢建議 (Moat)：<span class="mono" style="color:var(--accent)">${sug.suggested_moat_score} / 10</span></div>
           <div style="color:var(--text-secondary);margin-bottom:6px">${escapeHtml(sug.moat_rationale)}</div>
           <ul style="padding-left:16px;margin:0 0 6px 0;font-size:11px">${renderEv(sug.moat_evidence)}</ul>
-          ${(sug.moat_risks || []).length ? `<div style="font-size:11px;color:var(--amber)"><strong>主要風險：</strong>${sug.moat_risks.map((r) => escapeHtml(r)).join("；")}</div>` : ""}
         </div>
       </div>
+      ${
+        (sug.growth_drivers || []).length || (sug.potential_risks || []).length
+          ? `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px;margin-top:8px">
+              <div style="padding:8px 10px;border-radius:8px;background:var(--bg-card);border:1px solid var(--border)">
+                <div style="font-weight:700;margin-bottom:4px;color:var(--green)">未來增長動力</div>
+                <ul style="padding-left:16px;margin:0;font-size:11px;color:var(--text-secondary)">
+                  ${(sug.growth_drivers || []).map((g) => `<li style="margin-bottom:3px">${escapeHtml(g)}</li>`).join("")}
+                </ul>
+              </div>
+              <div style="padding:8px 10px;border-radius:8px;background:var(--bg-card);border:1px solid var(--border)">
+                <div style="font-weight:700;margin-bottom:4px;color:var(--amber)">潛在風險</div>
+                <ul style="padding-left:16px;margin:0;font-size:11px;color:var(--text-secondary)">
+                  ${(sug.potential_risks || [...(sug.catalyst_risks || []), ...(sug.moat_risks || [])]).map((r) => `<li style="margin-bottom:3px">${escapeHtml(r)}</li>`).join("")}
+                </ul>
+              </div>
+             </div>`
+          : ""
+      }
+      ${sug.management_guidance_summary ? `<div style="margin-top:8px;font-size:11px;color:var(--text-secondary)"><strong>管理層指引與最新申報摘要：</strong>${escapeHtml(sug.management_guidance_summary)}</div>` : ""}
+      ${
+        (sug.sources_checked || []).length
+          ? `<div style="margin-top:6px;font-size:11px;color:var(--text-muted);display:flex;gap:10px;flex-wrap:wrap">
+              <strong>原始資料來源：</strong>
+              ${sug.sources_checked.map((src) => `<a href="${escapeHtml(src.url)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">${escapeHtml(src.label)} ↗</a>`).join("")}
+             </div>`
+          : ""
+      }
       ${
         !isConfirmed
           ? `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-top:8px">
@@ -1947,6 +1985,13 @@ function renderIndustryView() {
     </div>
 
     ${renderUnlockImpactBanner(data.unlock_impact, "ind")}
+    ${
+      (data.deduplicated_duplicates || []).length > 0
+        ? `<div class="warn-banner" style="background:var(--accent-soft);border-color:var(--accent);color:var(--text-primary);margin-bottom:12px">
+            <strong style="color:var(--accent)">同公司多股別去重規則：</strong>${data.deduplicated_duplicates.map((d) => escapeHtml(d.note)).join(" ｜ ")}
+           </div>`
+        : ""
+    }
 
     <div class="sector-tabs">
       ${data.sectors
@@ -1961,14 +2006,15 @@ function renderIndustryView() {
     </div>
 
     <div class="kpi-strip">
-      <div class="kpi-card"><span class="kpi-label">本產業研究總數</span><span class="kpi-value mono">${activeSec.total_in_sector} 檔</span><span class="kpi-note">${escapeHtml(activeSec.sector)}</span></div>
-      <div class="kpi-card"><span class="kpi-label">正式合資格 Top 10</span><span class="kpi-value mono pos">${activeSec.eligible_count} 檔</span><span class="kpi-note">須通過全部 8/8 硬性初篩</span></div>
-      <div class="kpi-card"><span class="kpi-label">待補 1 項 / 候選觀察</span><span class="kpi-value mono" style="color:var(--accent)">${(activeSec.pending_one || []).length} / ${activeSec.candidates.length}</span><span class="kpi-note">待補 1 項為 7 通 0 未達 1 缺</span></div>
-      <div class="kpi-card"><span class="kpi-label">未通過 / 資料不足</span><span class="kpi-value mono warn">${activeSec.failed_screening.length} / ${activeSec.insufficient_data.length}</span><span class="kpi-note">需重新核對：${activeSec.needs_recheck_count} 檔</span></div>
+      <div class="kpi-card"><span class="kpi-label">本產業獨立公司數</span><span class="kpi-value mono">${activeSec.total_in_sector} 間</span><span class="kpi-note">${escapeHtml(activeSec.sector)}（已合併同公司雙重股別）</span></div>
+      <div class="kpi-card"><span class="kpi-label">正式合資格 Top 10</span><span class="kpi-value mono pos">${activeSec.eligible_count} 間</span><span class="kpi-note">須通過全部 8/8 硬性初篩</span></div>
+      <div class="kpi-card"><span class="kpi-label">Turnaround / 待核實 1 項</span><span class="kpi-value mono" style="color:var(--accent)">${(activeSec.turnaround_watch || []).length} / ${(activeSec.pending_one || []).length}</span><span class="kpi-note">N/M 虧轉盈不列重試，缺值取回後須再比門檻</span></div>
+      <div class="kpi-card"><span class="kpi-label">候選 / 未通過 / 不足</span><span class="kpi-value mono warn">${activeSec.candidates.length} / ${activeSec.failed_screening.length} / ${activeSec.insufficient_data.length}</span><span class="kpi-note">需重新核對：${activeSec.needs_recheck_count} 間</span></div>
     </div>
 
-    ${renderIndustryTableBlock(`正式 Top 10（實際合資格 ${activeSec.top10.length} 檔，絕不降標準填滿）`, activeSec.top10, true)}
-    ${(activeSec.pending_one || []).length > 0 ? renderIndustryTableBlock(`待補 1 項（7 通過 · 0 未達 · 1 缺資料，補齊即進正式 Top 10）`, activeSec.pending_one, false) : ""}
+    ${renderIndustryTableBlock(`正式 Top 10（實際合資格 ${activeSec.top10.length} 間，同一公司僅佔 1 個排名）`, activeSec.top10, true)}
+    ${(activeSec.turnaround_watch || []).length > 0 ? renderIndustryTableBlock(`Turnaround 觀察（EPS 虧轉盈 · 其餘初篩全過，供人工覆核）`, activeSec.turnaround_watch, false) : ""}
+    ${(activeSec.pending_one || []).length > 0 ? renderIndustryTableBlock(`待核實 1 項（7 通過 · 0 未達 · 0 N/M · 1 真缺值，取回後仍須比較門檻）`, activeSec.pending_one, false) : ""}
     ${renderIndustryTableBlock("候選觀察名單（列出明確不達標及缺失欄位）", activeSec.candidates, false)}
     ${renderIndustryTableBlock("未通過初篩 / 資料不足", [...activeSec.failed_screening, ...activeSec.insufficient_data], false)}
   `;
@@ -2027,7 +2073,7 @@ function renderIndustryTableBlock(title, rows, isRanked) {
                   <th class="right">Rev/Cat</th>
                   <th class="right">Moat</th>
                   <th class="right">合理價 / MOS</th>
-                  <th class="center">完整度</th>
+                  <th class="center">資料完整度 / 初篩覆蓋</th>
                 </tr>
               </thead>
               <tbody>
@@ -2050,13 +2096,16 @@ function renderIndustryTableBlock(title, rows, isRanked) {
                         ${
                           isRanked
                             ? `<strong>#${r.rank}</strong> <span class="muted">/ ${r.prev_rank ? `#${r.prev_rank}` : "新"}</span> ${r.rank_change > 0 ? `<span class="pos">▲${r.rank_change}</span>` : r.rank_change < 0 ? `<span class="neg">▼${Math.abs(r.rank_change)}</span>` : ""}`
-                            : `<span class="val-tag ${r.status_bucket === "待補 1 項" ? "val-fair" : "val-muted"}">${escapeHtml(r.passed_rules)}</span>${reasonHtml}`
+                            : `<span class="val-tag ${r.status_bucket === "待核實 1 項" ? "val-fair" : "val-muted"}">${escapeHtml(r.passed_rules)}</span>${reasonHtml}`
                         }
                       </td>
                       <td>
                         <div class="stock-cell" data-open="${escapeHtml(r.ticker)}">
                           <span class="ticker-pill mono">${escapeHtml(r.ticker)}</span>
-                          <div class="stock-meta"><span class="stock-name-main">${escapeHtml(r.zh_name || r.name)}</span><span class="stock-name-sub">${fmtPrice(r.price)}</span></div>
+                          <div class="stock-meta">
+                            <span class="stock-name-main">${escapeHtml(r.zh_name || r.name)} ${(r.merged_tickers || []).length ? `<span class="val-tag val-muted" style="font-size:10px">合併 ${escapeHtml(r.merged_tickers.join(","))}</span>` : ""} ${r.red_flag_count > 0 ? `<span class="val-tag val-expensive" style="font-size:10px" title="${escapeHtml((r.red_flags || []).map((f) => f.label).join("、"))}">🚩 ${r.red_flag_count}</span>` : ""}</span>
+                            <span class="stock-name-sub">${fmtPrice(r.price)}</span>
+                          </div>
                         </div>
                       </td>
                       <td class="right mono">
@@ -2074,7 +2123,10 @@ function renderIndustryTableBlock(title, rows, isRanked) {
                       <td class="right mono">${fmtScoreOrUnrated(r.revision_score)}</td>
                       <td class="right mono">${fmtScoreOrUnrated(r.moat_score)}</td>
                       <td class="right mono">${fmtPrice(r.fair_value, "—")}<div style="font-size:11px" class="${(r.margin_of_safety || 0) >= 0 ? "pos" : "neg"}">MOS ${fmtPct(r.margin_of_safety, true, 1, "—")}</div></td>
-                      <td class="center mono">${r.completeness_pct.toFixed(0)}%</td>
+                      <td class="center mono">
+                        <div>資料 ${r.completeness_pct.toFixed(0)}%</div>
+                        <div style="font-size:10px;color:${(r.screen_coverage_pct ?? 100) >= 100 ? "var(--green)" : "var(--amber)"}">初篩 ${r.screen_covered_count ?? 8}/8</div>
+                      </td>
                     </tr>
                   `;
                   })
@@ -2233,10 +2285,36 @@ function renderQualityCenterView() {
     ${renderUnlockImpactBanner(d.unlock_impact, "dq")}
 
     <div class="kpi-strip">
-      <div class="kpi-card"><span class="kpi-label">全池平均資料完整度</span><span class="kpi-value mono">${d.avg_completeness_pct}%</span><span class="kpi-note">共 ${d.total_universe} 檔研究股票</span></div>
-      <div class="kpi-card"><span class="kpi-label">綠色：已核對 / 橙色：來源差異</span><span class="kpi-value mono"><span class="pos">${sc.verified || 0}</span> / <span style="color:#fb923c">${sc.discrepancy || 0}</span></span><span class="kpi-note">口徑差異已逐項標示，絕不亂取平均</span></div>
-      <div class="kpi-card"><span class="kpi-label">黃色：需重新核對</span><span class="kpi-value mono warn">${sc.recheck || 0} 檔</span><span class="kpi-note">建議點右上角補抓 SEC 10-K</span></div>
-      <div class="kpi-card"><span class="kpi-label">紅色：失敗 / 灰色：不足</span><span class="kpi-value mono"><span class="neg">${sc.failed || 0}</span> / <span class="muted">${sc.insufficient || 0}</span></span><span class="kpi-note">保留最後一次成功數據與時間戳</span></div>
+      <div class="kpi-card"><span class="kpi-label">一般資料完整度</span><span class="kpi-value mono">${d.avg_completeness_pct}%</span><span class="kpi-note">共 ${d.total_universe} 檔研究股票</span></div>
+      <div class="kpi-card"><span class="kpi-label">初篩覆蓋率 (8 項硬篩)</span><span class="kpi-value mono" style="color:var(--accent)">${d.avg_screen_coverage_pct ?? 0}%</span><span class="kpi-note">與資料完整度分開統計 · Turnaround ${d.turnaround_count || 0} 檔</span></div>
+      <div class="kpi-card"><span class="kpi-label">綠色：已核對 / 橙色：來源差異</span><span class="kpi-value mono"><span class="pos">${sc.verified || 0}</span> / <span style="color:#fb923c">${sc.discrepancy || 0}</span></span><span class="kpi-note">FCF 已統一採年度 OCF − CapEx 口徑</span></div>
+      <div class="kpi-card"><span class="kpi-label">黃色：需核對 / 紅灰：異常</span><span class="kpi-value mono"><span class="warn">${sc.recheck || 0}</span> / <span class="neg">${sc.failed || 0}</span> / <span class="muted">${sc.insufficient || 0}</span></span><span class="kpi-note">保留最後一次成功數據與時間戳</span></div>
+    </div>
+
+    <!-- P0-4: Persistent Storage & Backup/Restore Verification Card -->
+    <div class="card" style="margin-bottom:16px">
+      <div class="card-header">
+        <div>
+          <div class="card-title">永久儲存狀態與備份還原驗證</div>
+          <div class="card-subtitle">
+            引擎：<strong class="mono">${escapeHtml(d.storage?.backend || "sqlite_wal")}</strong> ·
+            永久保存：<strong class="${d.storage?.persistent ? "pos" : "neg"}">${d.storage?.persistent ? "已啟用" : "暫時性磁碟（重新部署會重置）"}</strong> ·
+            已存快取 <strong class="mono">${d.table_row_counts?.stock_cache ?? 0}</strong> 檔 ·
+            研究筆記 <strong class="mono">${d.table_row_counts?.research_notes ?? 0}</strong> 筆 ·
+            雙週快照 <strong class="mono">${d.table_row_counts?.biweekly_cycles ?? 0}</strong> 輪
+          </div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <button class="btn btn-primary btn-sm" id="dq-verify-persist-btn">✓ 測試永久儲存與備份還原</button>
+          <a class="btn btn-outline btn-sm" href="/api/backup/full?download=true" download>下載完整備份 (.json)</a>
+          <label class="btn btn-outline btn-sm" style="cursor:pointer;margin:0">
+            匯入還原備份
+            <input type="file" id="dq-restore-file" accept=".json,application/json" style="display:none" />
+          </label>
+        </div>
+      </div>
+      ${d.storage?.warning ? `<div class="warn-banner" style="margin-top:8px">${escapeHtml(d.storage.warning)}</div>` : ""}
+      <div id="dq-verify-result" style="font-size:12px;color:var(--text-secondary)"></div>
     </div>
 
     <div class="table-wrap">
@@ -2245,9 +2323,10 @@ function renderQualityCenterView() {
           <tr>
             <th>標的</th>
             <th>狀態</th>
-            <th class="right">完整度</th>
+            <th class="right">資料完整度</th>
+            <th class="right">初篩覆蓋率</th>
             <th>資料來源 / SEC FY</th>
-            <th>口徑差異 / 缺失欄位 / 失敗原因</th>
+            <th>初篩缺項 / 口徑差異 / 失敗原因</th>
             <th>最後成功更新</th>
             <th class="center">操作</th>
           </tr>
@@ -2257,14 +2336,16 @@ function renderQualityCenterView() {
             .map(
               (r) => `
               <tr>
-                <td><span class="ticker-pill mono" style="cursor:pointer" data-open="${escapeHtml(r.ticker)}">${escapeHtml(r.ticker)}</span> <span style="margin-left:6px;font-weight:600">${escapeHtml(r.name)}</span></td>
+                <td><span class="ticker-pill mono" style="cursor:pointer" data-open="${escapeHtml(r.ticker)}">${escapeHtml(r.ticker)}</span> <span style="margin-left:6px;font-weight:600">${escapeHtml(r.name)}</span> ${r.is_turnaround ? `<span class="val-tag val-fair" style="font-size:10px">Turnaround</span>` : ""}</td>
                 <td>${dqBadgeHTML(r.overall_status)}</td>
                 <td class="right mono" style="font-weight:700">${r.completeness_pct.toFixed(0)}%</td>
+                <td class="right mono" style="font-weight:700;color:${(r.screen_coverage_pct ?? 0) >= 100 ? "var(--green)" : "var(--amber)"}">${r.screen_covered_count ?? 0}/${r.screen_total_count ?? 8} (${(r.screen_coverage_pct ?? 0).toFixed(0)}%)</td>
                 <td style="font-size:12px">${escapeHtml(r.data_source)} ${r.sec_latest_fy ? `(FY${escapeHtml(r.sec_latest_fy)})` : ""}</td>
                 <td style="white-space:normal;max-width:360px;font-size:11px">
                   ${r.last_error ? `<div class="neg">失敗：${escapeHtml(r.last_error)}</div>` : ""}
+                  ${(r.screen_missing_fields || []).length ? `<div class="warn">初篩缺項：${r.screen_missing_fields.map((x) => escapeHtml(x)).join("、")}</div>` : ""}
                   ${r.discrepancies.length ? `<div style="color:#fb923c">${r.discrepancies.map((x) => escapeHtml(x)).join("；")}</div>` : ""}
-                  ${r.missing_fields.length ? `<div class="muted">缺：${r.missing_fields.map((x) => escapeHtml(x)).join("、")}</div>` : `<span class="pos">核心欄位齊全</span>`}
+                  ${r.missing_fields.length ? `<div class="muted">一般缺項：${r.missing_fields.map((x) => escapeHtml(x)).join("、")}</div>` : (!(r.screen_missing_fields || []).length ? `<span class="pos">資料與初篩欄位齊全</span>` : "")}
                 </td>
                 <td class="mono" style="font-size:11px;color:var(--text-muted)">${fmtTimestamp(r.last_successful_update)}</td>
                 <td class="center"><button class="btn btn-outline btn-sm" data-dq-one="${escapeHtml(r.ticker)}">更新</button></td>
@@ -2277,6 +2358,43 @@ function renderQualityCenterView() {
     </div>
   `;
 
+  document.getElementById("dq-verify-persist-btn")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    const out = document.getElementById("dq-verify-result");
+    btn.disabled = true;
+    btn.textContent = "驗證中...";
+    try {
+      const res = await api.verifyStorageRoundtrip();
+      const ok = res.write_read_ok && res.backup_restore_roundtrip_ok;
+      if (out) {
+        out.innerHTML = `<div style="margin-top:8px;padding:8px 10px;border-radius:8px;background:var(--bg-elevated);border:1px solid ${ok ? "var(--green)" : "var(--red)"}">
+          <strong class="${ok ? "pos" : "neg"}">${ok ? "✓ 永久儲存與備份還原 Roundtrip 驗證通過！" : "✗ 驗證發現異常"}</strong>
+          · 讀寫測試：${res.write_read_ok ? "通過" : "失敗"} · 備份還原一致性：${res.backup_restore_roundtrip_ok ? "100% 一致" : "異常"}
+          · 股票快取 ${res.restored_row_counts?.stock_cache ?? 0}/${res.live_row_counts?.stock_cache ?? 0} · SHA-256：<span class="mono">${escapeHtml((res.checksum_sha256 || "").slice(0, 12))}</span>
+          ${res.redeploy_safe ? `<span class="pos"> · 可安全跨重新部署保存</span>` : `<span class="warn"> · 提醒：雲端需配置 PostgreSQL DATABASE_URL</span>`}
+        </div>`;
+      }
+      toast(ok ? "永久儲存與備份還原驗證通過" : "驗證失敗，請檢查訊息", ok ? "success" : "error");
+    } catch (err) {
+      toast(err.message, "error");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "✓ 測試永久儲存與備份還原";
+    }
+  });
+  document.getElementById("dq-restore-file")?.addEventListener("change", async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const txt = await file.text();
+      const parsed = JSON.parse(txt);
+      const res = await api.restoreFullBackup(parsed, "merge");
+      toast(`還原完成！已還原快取 ${res.restored_counts?.stock_cache ?? 0} 檔、研究筆記 ${res.restored_counts?.research_notes ?? 0} 筆`, "success");
+      await fetchQualityAndRender();
+    } catch (err) {
+      toast(`備份檔還原失敗：${err.message}`, "error");
+    }
+  });
   document.getElementById("dq-retry-unlock-btn")?.addEventListener("click", async (e) => {
     const btn = e.currentTarget;
     const tickers = (btn.dataset.retryTickers || "").split(",").filter(Boolean);
@@ -2347,6 +2465,8 @@ function renderBiweeklyView() {
   const main = document.getElementById("main-content");
   const d = state.biweeklyData;
   if (!d) return;
+  const fc = d.fundamental_changes || { items: [], top_improvers: [], top_deteriorators: [], has_baseline: false };
+  const rfList = d.red_flag_stocks || [];
 
   main.innerHTML = `
     <div class="section-header">
@@ -2355,10 +2475,11 @@ function renderBiweeklyView() {
         <p class="section-sub">本輪開始：${escapeHtml(d.start_date)} · 下次研究日：${escapeHtml(d.next_date)} · 模型版本：${escapeHtml(d.versions.alphalens)} / ${escapeHtml(d.versions.lawrence)}</p>
       </div>
       <div style="display:flex;gap:8px;flex-wrap:wrap">
-        <button class="btn btn-primary btn-sm" id="bw-snapshot-btn">封存本輪雙週排名快照</button>
+        <button class="btn btn-primary btn-sm" id="bw-oneclick-report-btn">✨ 一鍵完成雙週研究報告</button>
+        <button class="btn btn-outline btn-sm" id="bw-snapshot-btn">封存本輪雙週快照</button>
+        <a class="btn btn-outline btn-sm" href="/api/biweekly/report/export?format=markdown" download>下載報告 (.md)</a>
         <a class="btn btn-outline btn-sm" href="/api/export?format=csv" download>匯出 CSV</a>
-        <a class="btn btn-outline btn-sm" href="/api/export?format=excel" download>匯出 Excel</a>
-        <a class="btn btn-outline btn-sm" href="/api/export?format=json" download>JSON 備份</a>
+        <a class="btn btn-outline btn-sm" href="/api/backup/full?download=true" download>完整資料庫備份</a>
       </div>
     </div>
 
@@ -2368,9 +2489,102 @@ function renderBiweeklyView() {
 
     <div class="kpi-strip">
       <div class="kpi-card"><span class="kpi-label">研究完成進度</span><span class="kpi-value mono">${d.completed_count} <span style="font-size:13px;color:var(--text-muted)">/ ${d.total_universe}</span></span><span class="kpi-note">評估中 ${d.in_progress_count} · 需覆核 ${d.needs_review_count}</span></div>
-      <div class="kpi-card"><span class="kpi-label">全池平均資料完整度</span><span class="kpi-value mono">${d.avg_completeness_pct}%</span><span class="kpi-note">尚未完成產業：${d.unfinished_sectors.length} 個</span></div>
-      <div class="kpi-card"><span class="kpi-label">新入榜 / 跌出合資格</span><span class="kpi-value mono"><span class="pos">+${d.new_entries.length}</span> / <span class="neg">-${d.dropped_out.length}</span></span><span class="kpi-note">對比上一輪雙週快照</span></div>
-      <div class="kpi-card"><span class="kpi-label">歷史封存週期數</span><span class="kpi-value mono">${d.cycles.length} 輪</span><span class="kpi-note">每輪保留權重版本供重現</span></div>
+      <div class="kpi-card"><span class="kpi-label">基本面變化（改善 / 惡化）</span><span class="kpi-value mono"><span class="pos">🟢 ${fc.improved_count || 0}</span> / <span class="neg">🔴 ${fc.deteriorated_count || 0}</span></span><span class="kpi-note">對比 ${escapeHtml(fc.baseline_cycle?.cycle_id || "尚未封存上輪")}</span></div>
+      <div class="kpi-card"><span class="kpi-label">基本面警報待覆核</span><span class="kpi-value mono neg">🚩 ${d.red_flag_total_stocks || 0} 間</span><span class="kpi-note">供人工覆核，不改動評分權重</span></div>
+      <div class="kpi-card"><span class="kpi-label">新入榜 / 跌出 / 歷史週期</span><span class="kpi-value mono"><span class="pos">+${d.new_entries.length}</span> / <span class="neg">-${d.dropped_out.length}</span> · ${d.cycles.length}輪</span><span class="kpi-note">平均完整度 ${d.avg_completeness_pct}%</span></div>
+    </div>
+
+    <!-- Feature 2: Fundamental Change Monitor -->
+    <div class="card" style="margin-bottom:16px">
+      <div class="card-header">
+        <div>
+          <div class="card-title">📊 Fundamental Change Monitor（基本面變化監察）</div>
+          <div class="card-subtitle">追蹤每兩星期邊間公司基本面正在改善、邊間正在惡化（基準快照：${escapeHtml(fc.baseline_cycle?.cycle_id || "無")}）</div>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <select id="fc-cycle-select" style="padding:5px 8px;border-radius:7px;background:var(--bg-input);color:var(--text-primary);border:1px solid var(--border);font-size:12px">
+            ${(d.cycles || []).map((c) => `<option value="${escapeHtml(c.cycle_id)}" ${fc.baseline_cycle?.cycle_id === c.cycle_id ? "selected" : ""}>對比 ${escapeHtml(c.cycle_id)} (${c.universe_count}檔)</option>`).join("")}
+          </select>
+        </div>
+      </div>
+      <div id="fc-table-container">
+        ${
+          !(fc.items || []).length
+            ? `<p style="font-size:12px;color:var(--text-muted);padding:8px 0">尚無可對比的歷史快照變化，請先點「封存本輪雙週快照」。</p>`
+            : `<div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>股票</th>
+                      <th>產業</th>
+                      <th class="right">上輪評分</th>
+                      <th class="right">今輪評分</th>
+                      <th class="right">變化</th>
+                      <th>主要原因</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${fc.items
+                      .slice(0, 20)
+                      .map(
+                        (c) => `
+                        <tr>
+                          <td><span class="ticker-pill mono" style="cursor:pointer" data-open="${escapeHtml(c.ticker)}">${escapeHtml(c.ticker)}</span> <span style="font-size:12px;margin-left:4px">${escapeHtml(c.name)}</span></td>
+                          <td style="font-size:11px;color:var(--text-muted)">${escapeHtml(c.sector_label)}</td>
+                          <td class="right mono">${c.prev_score.toFixed(1)}</td>
+                          <td class="right mono" style="font-weight:700">${c.curr_score.toFixed(1)}</td>
+                          <td class="right mono" style="font-weight:800">
+                            ${c.delta > 0.2 ? `<span class="pos">🟢 +${c.delta.toFixed(1)}</span>` : c.delta < -0.2 ? `<span class="neg">🔴 ${c.delta.toFixed(1)}</span>` : `<span class="muted">0.0</span>`}
+                          </td>
+                          <td style="white-space:normal;font-size:12px">${escapeHtml(c.reason_summary)}</td>
+                        </tr>
+                      `
+                      )
+                      .join("")}
+                  </tbody>
+                </table>
+              </div>`
+        }
+      </div>
+    </div>
+
+    <!-- Feature 3: Fundamental Red Flags -->
+    <div class="card" style="margin-bottom:16px">
+      <div class="card-header">
+        <div>
+          <div class="card-title">🚩 Fundamental Red Flags（基本面警報監察）</div>
+          <div class="card-subtitle">自動偵測營收連兩季放緩、毛利率持續下降、EPS 預測下調、FCF 由正轉負、負債急升、股份大幅稀釋（僅供覆核，不改動原有評分權重）</div>
+        </div>
+        <span class="val-tag val-expensive">${d.red_flag_total_stocks || 0} 間觸發警報</span>
+      </div>
+      ${
+        rfList.length === 0
+          ? `<p style="font-size:12px;color:var(--green)">目前全池未偵測到重大基本面警報。</p>`
+          : `<div class="table-wrap">
+              <table class="data-table">
+                <thead><tr><th>股票</th><th>產業</th><th class="right">Lawrence</th><th>觸發警報與詳情</th></tr></thead>
+                <tbody>
+                  ${rfList
+                    .slice(0, 15)
+                    .map(
+                      (r) => `
+                      <tr>
+                        <td><span class="ticker-pill mono" style="cursor:pointer" data-open="${escapeHtml(r.ticker)}">${escapeHtml(r.ticker)}</span> <span style="font-size:12px;margin-left:4px">${escapeHtml(r.name)}</span></td>
+                        <td style="font-size:11px;color:var(--text-muted)">${escapeHtml(r.sector_label)}</td>
+                        <td class="right mono">${r.lawrence_score.toFixed(1)}</td>
+                        <td style="white-space:normal;font-size:12px">
+                          ${(r.red_flags || [])
+                            .map((f) => `<div style="margin-bottom:2px"><span class="val-tag ${f.severity === "high" ? "val-expensive" : "val-fair"}" style="font-size:10px">${escapeHtml(f.label)}</span> <span style="color:var(--text-secondary)">${escapeHtml(f.detail)}</span></div>`)
+                            .join("")}
+                        </td>
+                      </tr>
+                    `
+                    )
+                    .join("")}
+                </tbody>
+              </table>
+            </div>`
+      }
     </div>
 
     <div class="grid-2">
@@ -2423,6 +2637,79 @@ function renderBiweeklyView() {
     </div>
   `;
 
+  document.getElementById("bw-oneclick-report-btn")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    btn.textContent = "生成雙週報告中...";
+    try {
+      const rep = await api.getBiweeklyReport();
+      const pr = rep.pending_reviews || {};
+      const html = `
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px">
+          <div style="font-size:12px;color:var(--text-secondary)">獨立公司 <strong>${rep.unique_company_count}</strong> 間 · 合資格 <strong>${rep.eligible_count}</strong> 間 · 生成日期 ${escapeHtml(rep.report_date)}</div>
+          <div style="display:flex;gap:8px">
+            <a class="btn btn-primary btn-sm" href="/api/biweekly/report/export?format=markdown" download>下載 Markdown (.md)</a>
+            <a class="btn btn-outline btn-sm" href="/api/biweekly/report/export?format=json" download>下載 JSON</a>
+          </div>
+        </div>
+        <h4 style="margin:10px 0 6px;font-size:14px">1. 最值得深入研究嘅 10 隻股票</h4>
+        <div class="table-wrap" style="margin-bottom:12px">
+          <table class="data-table">
+            <thead><tr><th>#</th><th>股票</th><th>產業</th><th class="right">Lawrence</th><th class="right">估值空間</th><th>入選原因</th></tr></thead>
+            <tbody>
+              ${(rep.top_10_deep_dive || []).map((r) => `
+                <tr>
+                  <td class="mono">#${r.rank}</td>
+                  <td><strong>${escapeHtml(r.ticker)}</strong> ${escapeHtml(r.name)}</td>
+                  <td style="font-size:11px">${escapeHtml(r.sector_label)}</td>
+                  <td class="right mono">${r.lawrence_score.toFixed(1)}</td>
+                  <td class="right mono">${r.upside_pct != null ? `${r.upside_pct > 0 ? "+" : ""}${r.upside_pct.toFixed(1)}%` : "—"}</td>
+                  <td style="white-space:normal;font-size:11px">${escapeHtml((r.reasons || []).join("；"))}</td>
+                </tr>
+              `).join("")}
+            </tbody>
+          </table>
+        </div>
+        <div class="grid-2" style="margin-bottom:12px">
+          <div style="padding:10px;border-radius:8px;background:var(--bg-elevated);border:1px solid var(--border)">
+            <div style="font-weight:700;margin-bottom:6px;color:var(--green)">2. 🟢 基本面改善最大</div>
+            ${(rep.top_improvers || []).length ? rep.top_improvers.slice(0, 6).map((c) => `<div style="font-size:12px;margin-bottom:4px"><strong>${escapeHtml(c.ticker)}</strong> ${c.prev_score.toFixed(1)}→${c.curr_score.toFixed(1)} (<span class="pos">+${c.delta.toFixed(1)}</span>) · ${escapeHtml(c.reason_summary)}</div>`).join("") : `<div style="font-size:12px;color:var(--text-muted)">尚無顯著改善或未有上輪快照</div>`}
+          </div>
+          <div style="padding:10px;border-radius:8px;background:var(--bg-elevated);border:1px solid var(--border)">
+            <div style="font-weight:700;margin-bottom:6px;color:var(--red)">3. 🔴 基本面惡化最大</div>
+            ${(rep.top_deteriorators || []).length ? rep.top_deteriorators.slice(0, 6).map((c) => `<div style="font-size:12px;margin-bottom:4px"><strong>${escapeHtml(c.ticker)}</strong> ${c.prev_score.toFixed(1)}→${c.curr_score.toFixed(1)} (<span class="neg">${c.delta.toFixed(1)}</span>) · ${escapeHtml(c.reason_summary)}</div>`).join("") : `<div style="font-size:12px;color:var(--text-muted)">尚無顯著惡化或未有上輪快照</div>`}
+          </div>
+        </div>
+        <div style="padding:10px;border-radius:8px;background:var(--bg-elevated);border:1px solid var(--border);margin-bottom:12px;font-size:12px">
+          <div style="font-weight:700;margin-bottom:6px">4. 11 個 Sector Top 10 摘要（同公司已去重）</div>
+          ${(rep.sector_top10 || []).map((s) => `<div style="margin-bottom:3px"><strong>${escapeHtml(s.label)}</strong> (${s.eligible_count}/${s.total_in_sector})：${s.top10.length ? s.top10.map((x) => `${escapeHtml(x.ticker)}(${x.lawrence_score.toFixed(0)})`).join("、") : "無合資格"}</div>`).join("")}
+        </div>
+        <div style="padding:10px;border-radius:8px;background:var(--bg-elevated);border:1px solid var(--border);font-size:12px">
+          <div style="font-weight:700;margin-bottom:6px">5. 尚待覆核事項</div>
+          <div>• 新入榜：${(rep.new_entries || []).map((x) => escapeHtml(x.ticker)).join("、") || "無"} ｜ 跌出榜：${(rep.dropped_out || []).map((x) => escapeHtml(x.ticker)).join("、") || "無"}</div>
+          <div>• 待確認 AI 建議分數：${(pr.ai_pending_confirm || []).length} 檔</div>
+          <div>• EPS 虧轉盈 (Turnaround) 待覆核：${(pr.turnaround_review || []).length} 間（${(pr.turnaround_review || []).slice(0, 10).map((x) => escapeHtml(x.ticker)).join("、")}）</div>
+          <div>• 基本面警報待覆核：${(pr.red_flag_review || []).length} 間 ｜ 初篩缺項標的：${(pr.missing_screen_review || []).length} 間</div>
+        </div>
+      `;
+      openInspectorModal(`AlphaLens 雙週研究報告 (${rep.report_date})`, "已自動整理 11 產業 Top 10、變化監察、深入研究前 10 強與待覆核清單", html);
+    } catch (err) {
+      toast(`生成雙週報告失敗：${err.message}`, "error");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "✨ 一鍵完成雙週研究報告";
+    }
+  });
+  document.getElementById("fc-cycle-select")?.addEventListener("change", async (e) => {
+    const cid = e.target.value;
+    try {
+      const updated = await api.getFundamentalChanges(cid);
+      state.biweeklyData.fundamental_changes = updated;
+      renderBiweeklyView();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  });
   document.getElementById("bw-snapshot-btn")?.addEventListener("click", async () => {
     try {
       const res = await api.createBiweeklySnapshot();

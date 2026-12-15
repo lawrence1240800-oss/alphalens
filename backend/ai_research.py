@@ -349,6 +349,63 @@ def _score_moat(
     return score, rationale, evidence, risks
 
 
+def _build_growth_drivers(
+    analysis: StockAnalysis,
+    filings: List[Dict[str, Any]],
+    news: List[Dict[str, str]],
+) -> List[str]:
+    """Synthesize concrete fundamental future growth drivers grounded in SEC & consensus data."""
+    drivers: List[str] = []
+    rg = analysis.revenue_growth_detail
+    eg = analysis.eps_growth_detail
+    ar = analysis.analyst_revisions
+    rc = analysis.roic_detail
+    cf = analysis.cash_flow_detail
+
+    if rg and rg.annual_1y is not None and rg.annual_1y >= 12.0:
+        drivers.append(f"核心業務營收維持高成長（1Y {rg.annual_1y:+.1f}%，3Y CAGR {rg.cagr_3y:+.1f}%）" if rg.cagr_3y is not None else f"最新財年營收成長達 {rg.annual_1y:+.1f}%，擴張動能明確")
+    if ar and ar.forward_revenue_growth is not None and ar.forward_revenue_growth >= 8.0:
+        drivers.append(f"分析員共識預期本財年營收續增 {ar.forward_revenue_growth:+.1f}%" + (f"，EPS 預期增長 {ar.forward_eps_growth:+.1f}%" if ar.forward_eps_growth is not None else ""))
+    if ar and ar.next_fy_eps_growth is not None and ar.next_fy_eps_growth >= 10.0:
+        drivers.append(f"下財年 (+1y) 共識預期 EPS 成長 {ar.next_fy_eps_growth:+.1f}%，具中長期盈利能見度")
+    if eg and eg.is_turnaround:
+        drivers.append("公司處於盈利 Turnaround（虧轉盈）拐點，經營槓桿釋放可望帶動後續獲利彈性")
+    if rc and rc.avg_3y is not None and rc.avg_3y >= 15.0:
+        drivers.append(f"高投入資本回報率（3Y ROIC {rc.avg_3y:.1f}%）支持保留盈餘高效再投資複利擴張")
+    if cf and cf.annual_fcf is not None and cf.annual_fcf > 0 and cf.fcf_margin is not None and cf.fcf_margin >= 15.0:
+        drivers.append(f"強勁標準自由現金流（FCF ${cf.annual_fcf/1e9:.2f}B，利潤率 {cf.fcf_margin:.1f}%）支撐研發投入、併購或回購")
+    if news:
+        drivers.append(f"最新公開動態參考：{news[0]['title'][:85]}（{news[0]['publisher']}）")
+    if not drivers:
+        drivers.append("建議查閱最新 10-K/10-Q MD&A 及業績電話會議逐字稿，核對新產品線、市佔擴張與定價策略。")
+    return drivers[:5]
+
+
+def _build_management_guidance_summary(
+    analysis: StockAnalysis,
+    filings: List[Dict[str, Any]],
+    news: List[Dict[str, str]],
+) -> str:
+    """Summarize available management guidance & earnings call filing references honestly."""
+    parts: List[str] = []
+    earnings_8k = next((f for f in filings if f["form"] == "8-K" and "2.02" in (f.get("items") or [])), None)
+    latest_10q = next((f for f in filings if f["form"] in ("10-Q", "10-Q/A")), None)
+    ar = analysis.analyst_revisions
+
+    if earnings_8k:
+        parts.append(f"最新 SEC 8-K 業績公告（Item 2.02）申報日：{earnings_8k['filing_date']}")
+    if latest_10q:
+        parts.append(f"最新 10-Q 季報期結：{latest_10q.get('report_date') or latest_10q['filing_date']}")
+    if ar and ar.current_estimate is not None:
+        rev_txt = f"，30日共識修正 {ar.rev_30d_pct:+.2f}%" if ar.rev_30d_pct is not None else ""
+        parts.append(f"市場當期 EPS 共識 ${ar.current_estimate:.2f}（{ar.num_analysts or '—'} 位分析員{rev_txt}）")
+    if news:
+        parts.append(f"已檢索 {len(news)} 則近期財經報導")
+    else:
+        parts.append("目前離線或未抓取法說會逐字稿，建議點開下方 SEC 8-K 與官方 IR 核對最新管理層指引")
+    return "；".join(parts)
+
+
 def generate_ai_research_suggestion(analysis: StockAnalysis) -> AIResearchSuggestion:
     """
     Generate an evidence-backed AI Fundamental Research Suggestion (Catalysts 0-10 & Moat 0-10).
@@ -361,11 +418,24 @@ def generate_ai_research_suggestion(analysis: StockAnalysis) -> AIResearchSugges
         if cik
         else "https://www.sec.gov/edgar/searchedgar/companysearch"
     )
-    filings = get_recent_filings(cik, forms=("10-K", "10-K/A", "20-F", "10-Q", "8-K"), limit=10) if cik else []
+    try:
+        filings = get_recent_filings(cik, forms=("10-K", "10-K/A", "20-F", "10-Q", "8-K"), limit=10) if cik else []
+    except Exception:
+        filings = []
     news = _fetch_official_news(sym, limit=5)
 
     cat_score, cat_rat, cat_ev, cat_risks = _score_catalysts(analysis, filings, news, sec_browse_url)
     moat_score, moat_rat, moat_ev, moat_risks = _score_moat(analysis, filings, sec_browse_url)
+    growth_drivers = _build_growth_drivers(analysis, filings, news)
+    guidance_summary = _build_management_guidance_summary(analysis, filings, news)
+
+    # Consolidate potential risks (Red Flags + Catalyst risks + Moat risks, deduplicated)
+    potential_risks: List[str] = []
+    for rf in getattr(analysis, "red_flags", None) or []:
+        potential_risks.append(f"[基本面警報] {rf.label}：{rf.detail}")
+    for r in cat_risks + moat_risks:
+        if r not in potential_risks:
+            potential_risks.append(r)
 
     sources_checked: List[Dict[str, str]] = []
     for f in filings[:5]:
@@ -375,22 +445,45 @@ def generate_ai_research_suggestion(analysis: StockAnalysis) -> AIResearchSugges
                 "url": f["filing_url"],
             }
         )
+    if not filings and cik:
+        sources_checked.append({"label": f"SEC EDGAR CIK {cik}", "url": sec_browse_url})
     if analysis.ir_url:
         sources_checked.append({"label": "Company Investor Relations", "url": analysis.ir_url})
     sources_checked.append({"label": "Yahoo Finance Analysis", "url": f"https://finance.yahoo.com/quote/{sym}/analysis"})
+
+    copyable_prompt = (
+        f"請以最新官方 SEC 10-K/10-Q/8-K 財報、公司 IR 及業績電話會議為依據，評估 {sym}（{analysis.zh_name or analysis.name}）在 Lawrence 100 分框架中尚未評分之兩項：\n"
+        f"1. 催化因素（Catalysts，0–10 分）：列出支持證據、反面證據、資料日期、事件預計時間或驗證條件與建議分數。\n"
+        f"2. 競爭優勢／護城河（Moat，0–10 分）：列出支持證據、反面證據、資料日期、驗證條件與建議分數。\n"
+        f"規則：純基本面分析，不引入技術分析/VCP/期權；無可核實證據請留空不猜測。\n"
+        f"官方財報入口：{sec_browse_url}"
+    )
+
+    cat_final_score: Optional[float] = cat_score if cat_ev else None
+    moat_final_score: Optional[float] = moat_score if moat_ev else None
+    cat_verify = "下季 10-Q／8-K 業績公告核對營收增速與管理層指引是否兌現，以及 30 日共識 EPS 修正方向"
+    moat_verify = "下年度 10-K 核對 3 年平均 ROIC 是否維持 > 10%（且高於 WACC）及毛利率是否穩定不收窄"
 
     return AIResearchSuggestion(
         ticker=sym,
         status="suggested",
         engine="Evidence-Grounded SEC 10-K/10-Q/8-K & News Research Synthesizer",
+        ai_connected=False,
+        ai_connection_label="AI 未連接（SEC／官方財報證據彙整模式，可複製指令供外部模型或手動完成）",
         generated_at=datetime.now(timezone.utc).isoformat(),
-        suggested_catalyst_score=cat_score,
+        suggested_catalyst_score=cat_final_score,
         catalyst_rationale=cat_rat,
+        catalyst_verification_condition=cat_verify,
         catalyst_evidence=cat_ev,
         catalyst_risks=cat_risks,
-        suggested_moat_score=moat_score,
+        suggested_moat_score=moat_final_score,
         moat_rationale=moat_rat,
+        moat_verification_condition=moat_verify,
         moat_evidence=moat_ev,
         moat_risks=moat_risks,
+        growth_drivers=growth_drivers,
+        potential_risks=potential_risks[:8],
+        management_guidance_summary=guidance_summary,
+        copyable_prompt=copyable_prompt,
         sources_checked=sources_checked,
     )

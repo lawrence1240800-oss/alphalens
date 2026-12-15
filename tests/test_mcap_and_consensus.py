@@ -154,7 +154,7 @@ class TestMarketCapAndScreening(unittest.TestCase):
         self.assertEqual(lw_missing.passed_count, 7)
         self.assertEqual(lw_missing.failed_count, 0)
         self.assertEqual(lw_missing.insufficient_count, 1)
-        self.assertEqual(lw_missing.status_bucket, "待補 1 項")
+        self.assertEqual(lw_missing.status_bucket, "待核實 1 項")
         self.assertEqual(lw_missing.pending_missing_fields[0]["field"], "market_cap")
 
     def test_02_exact_threshold_boundaries_preserve_strict_greater_than(self):

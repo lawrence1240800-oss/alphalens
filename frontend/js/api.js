@@ -54,6 +54,17 @@ export const api = {
     request(`/api/industry-rankings?revision_window=${encodeURIComponent(revisionWindow)}`),
   getDataQuality: () => request("/api/data-quality"),
   getBiweekly: () => request("/api/biweekly"),
+  getFundamentalChanges: (cycleId = "") =>
+    request(`/api/fundamental-changes${cycleId ? `?cycle_id=${encodeURIComponent(cycleId)}` : ""}`),
+  getRedFlags: () => request("/api/red-flags"),
+  getBiweeklyReport: () => request("/api/biweekly/report"),
+  getStorageStatus: () => request("/api/storage/status"),
+  verifyStorageRoundtrip: () => request("/api/storage/verify-roundtrip", { method: "POST" }),
+  restoreFullBackup: (backup, mode = "merge") =>
+    request("/api/backup/restore", {
+      method: "POST",
+      body: JSON.stringify({ backup, mode }),
+    }),
   createBiweeklySnapshot: () => request("/api/biweekly/snapshot", { method: "POST" }),
   updateResearchNote: (ticker, payload) =>
     request(`/api/research/${encodeURIComponent(ticker)}`, {

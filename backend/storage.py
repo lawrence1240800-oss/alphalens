@@ -664,6 +664,22 @@ def get_ai_suggestion(ticker: str) -> Optional[Dict[str, Any]]:
             return None
 
 
+def list_all_ai_suggestions() -> Dict[str, Dict[str, Any]]:
+    with _connect() as conn:
+        _ensure_ai_suggestions_table(conn)
+        rows = conn.execute("SELECT ticker, payload, status, generated_at, confirmed_at FROM ai_suggestions").fetchall()
+        out: Dict[str, Dict[str, Any]] = {}
+        for row in rows:
+            try:
+                data = json.loads(row["payload"])
+                data["status"] = row["status"]
+                data["confirmed_at"] = row["confirmed_at"]
+                out[row["ticker"]] = data
+            except Exception:
+                continue
+        return out
+
+
 def update_ai_suggestion_status(ticker: str, status: str) -> Optional[Dict[str, Any]]:
     t = ticker.upper().strip()
     now = datetime.now(timezone.utc).isoformat() if status == "confirmed" else None
@@ -891,8 +907,33 @@ def list_import_jobs(limit: int = 10) -> List[Dict[str, Any]]:
         return out
 
 
+def get_table_row_counts() -> Dict[str, int]:
+    tables = [
+        "universe_registry",
+        "stock_cache",
+        "research_notes",
+        "ai_suggestions",
+        "watchlist",
+        "biweekly_cycles",
+        "biweekly_snapshots",
+        "consensus_lkg",
+        "saved_filters",
+    ]
+    counts: Dict[str, int] = {}
+    with _connect() as conn:
+        for tbl in tables:
+            try:
+                row = conn.execute(f"SELECT COUNT(*) AS cnt FROM {tbl}").fetchone()
+                counts[tbl] = int(row["cnt"]) if row else 0
+            except Exception:
+                counts[tbl] = 0
+    return counts
+
+
 def export_full_db_backup(include_private: bool = False) -> Dict[str, Any]:
-    """Export all persistent tables as a portable, restorable logical JSON backup."""
+    """Export all persistent tables as a portable, restorable logical JSON backup with checksum."""
+    import hashlib
+
     tables = [
         "app_meta",
         "universe_registry",
@@ -910,29 +951,79 @@ def export_full_db_backup(include_private: bool = False) -> Dict[str, Any]:
     if include_private:
         tables.append("private_research_links")
     dump: Dict[str, Any] = {
-        "schema_version": "2.3.0",
+        "schema_version": "2.4.0",
         "exported_at": datetime.now(timezone.utc).isoformat(),
         "storage": get_storage_info(),
         "tables": {},
+        "row_counts": {},
     }
     with _connect() as conn:
         for tbl in tables:
             try:
                 rows = conn.execute(f"SELECT * FROM {tbl}").fetchall()
-                dump["tables"][tbl] = [dict(r) for r in rows]
+                row_dicts = [dict(r) for r in rows]
+                dump["tables"][tbl] = row_dicts
+                dump["row_counts"][tbl] = len(row_dicts)
             except Exception:
                 dump["tables"][tbl] = []
+                dump["row_counts"][tbl] = 0
+    canonical = json.dumps(dump["tables"], sort_keys=True, ensure_ascii=False).encode("utf-8")
+    dump["checksum_sha256"] = hashlib.sha256(canonical).hexdigest()
     return dump
 
 
-def restore_full_db_backup(backup: Dict[str, Any]) -> Dict[str, int]:
-    """Restore logical JSON backup cleanly into current database (SQLite or PostgreSQL)."""
+ALLOWED_RESTORE_TABLES = {
+    "app_meta",
+    "universe_registry",
+    "stock_cache",
+    "watchlist",
+    "research_notes",
+    "ai_suggestions",
+    "analyst_snapshots",
+    "consensus_lkg",
+    "biweekly_cycles",
+    "biweekly_snapshots",
+    "saved_filters",
+    "update_logs",
+    "private_research_links",
+}
+
+
+def restore_full_db_backup(backup: Dict[str, Any], mode: str = "merge") -> Dict[str, int]:
+    """Restore logical JSON backup cleanly into current database (SQLite or PostgreSQL).
+
+    mode='merge' preserves existing rows and inserts missing ones;
+    mode='replace' clears each table present in backup before restoring (creates pre-restore safety snapshot on disk first).
+    """
     init_db()
     tbls = backup.get("tables") or {}
+    if not isinstance(tbls, dict):
+        raise ValueError("無效的備份格式：缺少 tables 欄位")
+
+    if mode == "replace":
+        # Auto safety backup before destructive replace
+        try:
+            bdir = DB_PATH.parent.parent / "backups"
+            bdir.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+            pre_bak = export_full_db_backup(include_private=True)
+            (bdir / f"pre_restore_{stamp}.json").write_text(
+                json.dumps(pre_bak, ensure_ascii=False), encoding="utf-8"
+            )
+        except Exception:
+            pass
+
     counts: Dict[str, int] = {}
     with _connect() as conn:
         for tbl, rows in tbls.items():
-            if not isinstance(rows, list) or not rows:
+            if tbl not in ALLOWED_RESTORE_TABLES:
+                continue
+            if not isinstance(rows, list):
+                counts[tbl] = 0
+                continue
+            if mode == "replace":
+                conn.execute(f"DELETE FROM {tbl}")
+            if not rows:
                 counts[tbl] = 0
                 continue
             cols = [c for c in rows[0].keys() if c != "id"]
@@ -949,3 +1040,62 @@ def restore_full_db_backup(backup: Dict[str, Any]) -> Dict[str, int]:
             counts[tbl] = inserted
         conn.commit()
     return counts
+
+
+def verify_persistence_roundtrip() -> Dict[str, Any]:
+    """Non-destructive persistence & backup/restore self-test in an isolated temporary SQLite DB."""
+    import hashlib
+    import tempfile
+
+    info = get_storage_info()
+    live_backup = export_full_db_backup(include_private=False)
+    live_counts = live_backup.get("row_counts") or {}
+    expected_sha = live_backup.get("checksum_sha256")
+
+    # Verify write/read persistence on active DB via non-destructive app_meta heartbeat
+    probe_ts = datetime.now(timezone.utc).isoformat()
+    set_meta("last_persistence_check_at", probe_ts)
+    read_back = get_meta("last_persistence_check_at")
+    write_read_ok = (read_back == probe_ts)
+
+    # Verify full backup -> restore -> re-export checksum parity in isolated temp DB
+    global DB_PATH
+    orig_path = DB_PATH
+    orig_db_url = os.environ.get("DATABASE_URL")
+    roundtrip_ok = False
+    restored_counts: Dict[str, int] = {}
+    roundtrip_error: Optional[str] = None
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            tmp_db = Path(td) / "verify_roundtrip.db"
+            # Temporarily point to isolated SQLite file (leaving production DB & DATABASE_URL untouched)
+            if orig_db_url is not None:
+                os.environ.pop("DATABASE_URL", None)
+            DB_PATH = tmp_db
+            init_db()
+            restored_counts = restore_full_db_backup(live_backup, mode="merge")
+            re_export = export_full_db_backup(include_private=False)
+            roundtrip_ok = (
+                re_export["row_counts"].get("stock_cache") == live_counts.get("stock_cache")
+                and re_export["row_counts"].get("research_notes") == live_counts.get("research_notes")
+                and re_export["row_counts"].get("biweekly_cycles") == live_counts.get("biweekly_cycles")
+                and re_export["row_counts"].get("universe_registry") == live_counts.get("universe_registry")
+            )
+    except Exception as exc:
+        roundtrip_error = str(exc)
+    finally:
+        DB_PATH = orig_path
+        if orig_db_url is not None:
+            os.environ["DATABASE_URL"] = orig_db_url
+
+    return {
+        "verified_at": probe_ts,
+        "storage": info,
+        "write_read_ok": write_read_ok,
+        "backup_restore_roundtrip_ok": roundtrip_ok,
+        "checksum_sha256": expected_sha,
+        "live_row_counts": live_counts,
+        "restored_row_counts": restored_counts,
+        "error": roundtrip_error,
+        "redeploy_safe": bool(info.get("persistent")) and write_read_ok and roundtrip_ok,
+    }

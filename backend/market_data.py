@@ -526,14 +526,30 @@ def _build_data_quality(
     ar_status_eps = "recheck" if ar_stale else ("verified" if (ar and ar.forward_eps is not None) else "insufficient")
     ar_status_rev = "recheck" if ar_stale else ("verified" if (ar and ar.rev_30d_pct is not None) else "insufficient")
 
+    eps_1y_turn = bool(
+        stock.eps_growth_detail
+        and (
+            stock.eps_growth_detail.annual_1y_classification == "turnaround"
+            or (stock.eps_growth_detail.annual_1y is None and stock.eps_growth_detail.annual_1y_note and "虧轉盈" in stock.eps_growth_detail.annual_1y_note)
+        )
+    )
+    eps_3y_turn = bool(
+        stock.eps_growth_detail
+        and (
+            stock.eps_growth_detail.cagr_3y_classification == "turnaround"
+            or (stock.eps_growth_detail.cagr_3y is None and stock.eps_growth_detail.cagr_3y_note and "虧轉盈" in stock.eps_growth_detail.cagr_3y_note)
+        )
+    )
+
     checks = [
         ("price", "最新股價", stock.price, "Yahoo Finance 市場報價", yahoo_url, stock.trade_date or "最新交易日", stock.trading_currency, "Last Trade / Official Close", "verified" if stock.price else "failed", False, None, None),
         ("market_cap", f"總市值（{mc_det.label if mc_det else '資料不足'}）", stock.market_cap, mc_src, sec_url if (mc_det and mc_det.method == "derived") else yahoo_url, mc_det.shares_as_of_date if (mc_det and mc_det.shares_as_of_date) else (stock.trade_date or "最新交易日"), stock.trading_currency, mc_formula, mc_status, bool(mc_det and mc_det.stale), None, mc_note),
         ("revenue_1y", "年度營收成長 (1Y)", stock.revenue_growth_detail.annual_1y if stock.revenue_growth_detail else None, fin_src, fin_url, fy_lbl, "%", "(Current FY Rev / Prev FY Rev - 1) × 100", "verified" if (sec_ok and stock.revenue_growth_detail and stock.revenue_growth_detail.annual_1y is not None) else ("recheck" if (stock.revenue_growth_detail and stock.revenue_growth_detail.annual_1y is not None) else "insufficient"), False, None, None),
         ("revenue_cagr_3y", "營收 3 年 CAGR", stock.revenue_growth_detail.cagr_3y if stock.revenue_growth_detail else None, fin_src, fin_url, fy_lbl, "%", "[(FY Rev / FY-3 Rev)^(1/3) - 1] × 100", "verified" if (sec_ok and stock.revenue_growth_detail and stock.revenue_growth_detail.cagr_3y is not None) else ("recheck" if (stock.revenue_growth_detail and stock.revenue_growth_detail.cagr_3y is not None) else "insufficient"), False, None, None),
         ("revenue_cagr_5y", "營收 5 年 CAGR", stock.revenue_growth_detail.cagr_5y if stock.revenue_growth_detail else None, fin_src, fin_url, fy_lbl, "%", "[(FY Rev / FY-5 Rev)^(1/5) - 1] × 100", "verified" if (sec_ok and stock.revenue_growth_detail and stock.revenue_growth_detail.cagr_5y is not None) else "insufficient", False, None, None),
-        ("eps_1y", "年度 EPS 成長 (GAAP Diluted)", stock.eps_growth_detail.annual_1y if stock.eps_growth_detail else None, fin_src, fin_url, fy_lbl, "%", "(Current FY Diluted EPS / Prev FY Diluted EPS - 1) × 100", "verified" if (sec_ok and stock.eps_growth_detail and stock.eps_growth_detail.annual_1y is not None) else ("recheck" if (stock.eps_growth_detail and stock.eps_growth_detail.annual_1y is not None) else "insufficient"), False, None, stock.eps_growth_detail.annual_1y_note if stock.eps_growth_detail else None),
-        ("fcf_annual", "年度自由現金流 (FCF)", stock.cash_flow_detail.annual_fcf if stock.cash_flow_detail else None, fin_src, fin_url, fy_lbl, "USD", "Operating Cash Flow - Cash Capital Expenditure", "verified" if (sec_ok and stock.cash_flow_detail and stock.cash_flow_detail.annual_fcf is not None) else ("recheck" if (stock.cash_flow_detail and stock.cash_flow_detail.annual_fcf is not None) else "insufficient"), False, None, None),
+        ("eps_1y", "年度 EPS 成長 (GAAP Diluted)", "Turnaround" if eps_1y_turn else (stock.eps_growth_detail.annual_1y if stock.eps_growth_detail else None), fin_src, fin_url, fy_lbl, "%", "(Current FY Diluted EPS / Prev FY Diluted EPS - 1) × 100", "verified" if (sec_ok and (eps_1y_turn or (stock.eps_growth_detail and stock.eps_growth_detail.annual_1y is not None))) else ("recheck" if (eps_1y_turn or (stock.eps_growth_detail and stock.eps_growth_detail.annual_1y is not None)) else "insufficient"), False, None, "Turnaround（虧轉盈）" if eps_1y_turn else (stock.eps_growth_detail.annual_1y_note if stock.eps_growth_detail else None)),
+        ("eps_cagr_3y", "EPS 3 年 CAGR (GAAP Diluted)", "Turnaround" if eps_3y_turn else (stock.eps_growth_detail.cagr_3y if stock.eps_growth_detail else None), fin_src, fin_url, fy_lbl, "%", "[(FY Diluted EPS / FY-3 Diluted EPS)^(1/3) - 1] × 100", "verified" if (sec_ok and (eps_3y_turn or (stock.eps_growth_detail and stock.eps_growth_detail.cagr_3y is not None))) else ("recheck" if (eps_3y_turn or (stock.eps_growth_detail and stock.eps_growth_detail.cagr_3y is not None)) else "insufficient"), False, None, "Turnaround（基期虧損，虧轉盈）" if eps_3y_turn else (stock.eps_growth_detail.cagr_3y_note if stock.eps_growth_detail else None)),
+        ("fcf_annual", "年度自由現金流 (OCF − CapEx)", stock.cash_flow_detail.annual_fcf if stock.cash_flow_detail else None, fin_src, fin_url, fy_lbl, "USD", "統一年度標準口徑：Operating Cash Flow − Cash Capital Expenditure", "verified" if (sec_ok and stock.cash_flow_detail and stock.cash_flow_detail.annual_fcf is not None) else ("recheck" if (stock.cash_flow_detail and stock.cash_flow_detail.annual_fcf is not None) else "insufficient"), False, None, stock.cash_flow_detail.vendor_diff_note if stock.cash_flow_detail else None),
         ("roic_3y", "ROIC 3 年平均", stock.roic_detail.avg_3y if stock.roic_detail else None, fin_src, fin_url, fy_lbl, "%", "Mean(NOPAT / Avg Invested Capital) over 3 FYs", "verified" if (sec_ok and stock.roic_detail and stock.roic_detail.avg_3y is not None) else ("recheck" if (stock.roic_detail and stock.roic_detail.avg_3y is not None) else "insufficient"), False, None, None),
         ("roa", "資產報酬率 (ROA)", stock.roa, fin_src, fin_url, fy_lbl, "%", "Net Income / Average Total Assets × 100", "verified" if (sec_ok and stock.roa is not None) else ("recheck" if stock.roa is not None else "insufficient"), False, None, None),
         ("debt_to_equity", "負債權益比 (D/E)", stock.debt_to_equity, fin_src, fin_url, fy_lbl, "x", "Total Interest-Bearing Debt / Shareholders' Equity", "verified" if (sec_ok and stock.debt_to_equity is not None) else ("recheck" if stock.debt_to_equity is not None else "insufficient"), False, None, None),
@@ -881,16 +897,33 @@ def fetch_stock_from_yahoo(ticker: str) -> StockMetrics:
         if latest_h and prev_h and latest_h.eps is not None and prev_h.eps is not None:
             if prev_h.eps > 0 and latest_h.eps > 0:
                 eps_detail.annual_1y = round((latest_h.eps / prev_h.eps - 1.0) * 100.0, 2)
+                eps_detail.annual_1y_classification = "normal"
             elif prev_h.eps <= 0 and latest_h.eps > 0:
-                eps_detail.annual_1y_note = "N/M（虧轉盈）"
+                eps_detail.annual_1y_note = "Turnaround（虧轉盈）"
+                eps_detail.annual_1y_classification = "turnaround"
+                eps_detail.is_turnaround = True
             elif prev_h.eps > 0 and latest_h.eps <= 0:
                 eps_detail.annual_1y_note = "N/M（盈轉虧）"
+                eps_detail.annual_1y_classification = "profit_to_loss"
             else:
                 eps_detail.annual_1y_note = "N/M（持續虧損）"
+                eps_detail.annual_1y_classification = "persistent_loss"
             eps_detail.current_fy_eps = latest_h.eps
             eps_detail.prev_fy_eps = prev_h.eps
-        if len(historical) >= 4 and historical[-1].eps and historical[-4].eps and historical[-1].eps > 0 and historical[-4].eps > 0:
-            eps_detail.cagr_3y = round(((historical[-1].eps / historical[-4].eps) ** (1.0 / 3.0) - 1.0) * 100.0, 2)
+        if len(historical) >= 4 and historical[-1].eps is not None and historical[-4].eps is not None:
+            if historical[-1].eps > 0 and historical[-4].eps > 0:
+                eps_detail.cagr_3y = round(((historical[-1].eps / historical[-4].eps) ** (1.0 / 3.0) - 1.0) * 100.0, 2)
+                eps_detail.cagr_3y_classification = "normal"
+            elif historical[-4].eps <= 0 and historical[-1].eps > 0:
+                eps_detail.cagr_3y_note = "Turnaround（基期虧損，虧轉盈）"
+                eps_detail.cagr_3y_classification = "turnaround"
+                eps_detail.is_turnaround = True
+            elif historical[-4].eps > 0 and historical[-1].eps <= 0:
+                eps_detail.cagr_3y_note = "N/M（當期為負，盈轉虧）"
+                eps_detail.cagr_3y_classification = "profit_to_loss"
+            else:
+                eps_detail.cagr_3y_note = "N/M（基期與當期皆為負）"
+                eps_detail.cagr_3y_classification = "persistent_loss"
     else:
         if eps_detail.quarterly_yoy is None:
             eps_detail.quarterly_yoy = yh_q_eps_g
@@ -913,30 +946,36 @@ def fetch_stock_from_yahoo(ticker: str) -> StockMetrics:
             status="優異" if (avg_3 or lat_r or 0) >= 15 else ("良好" if (avg_3 or lat_r or 0) >= 10 else ("資料不足" if lat_r is None else "普通")),
         )
 
-    # --- Free Cash Flow ---
+    # --- Free Cash Flow (Strictly Unified: Annual OCF - CapEx for screening) ---
     yh_levered_fcf_raw = _safe_float(info.get("freeCashflow"))
     yh_levered_fcf = round(yh_levered_fcf_raw * fx_rate, 2) if yh_levered_fcf_raw is not None else None
     if cf_detail is None:
-        ann_fcf = latest_h.free_cash_flow if latest_h else None
+        ann_ocf = latest_h.operating_cash_flow if latest_h else None
+        ann_capex = abs(latest_h.capex) if (latest_h and latest_h.capex is not None) else None
+        ann_fcf = round(ann_ocf - ann_capex, 2) if (ann_ocf is not None and ann_capex is not None) else (latest_h.free_cash_flow if latest_h else None)
         cf_detail = CashFlowMetrics(
             annual_fcf=ann_fcf,
-            annual_ocf=latest_h.operating_cash_flow if latest_h else None,
-            annual_capex=latest_h.capex if latest_h else None,
-            fcf_margin=latest_h.fcf_margin if latest_h else None,
+            annual_ocf=ann_ocf,
+            annual_capex=ann_capex,
+            fcf_margin=round((ann_fcf / latest_h.revenue) * 100.0, 2) if (ann_fcf is not None and latest_h and latest_h.revenue and latest_h.revenue > 0) else (latest_h.fcf_margin if latest_h else None),
             fcf_yield=round((ann_fcf / market_cap) * 100.0, 2) if (ann_fcf is not None and market_cap and market_cap > 0) else None,
+            fcf_basis="年度標準 FCF (OCF − CapEx)",
         )
     else:
+        if cf_detail.annual_ocf is not None and cf_detail.annual_capex is not None:
+            cf_detail.annual_fcf = round(cf_detail.annual_ocf - abs(cf_detail.annual_capex), 2)
+        cf_detail.fcf_basis = "年度標準 FCF (OCF − CapEx)"
         if cf_detail.annual_fcf is not None and market_cap and market_cap > 0:
             cf_detail.fcf_yield = round((cf_detail.annual_fcf / market_cap) * 100.0, 2)
     cf_detail.ttm_fcf = yh_ttm_fcf
     cf_detail.levered_fcf = yh_levered_fcf
     if cf_detail.annual_fcf is not None and yh_levered_fcf is not None and abs(cf_detail.annual_fcf) > 1e6:
         if abs(cf_detail.annual_fcf - yh_levered_fcf) / abs(cf_detail.annual_fcf) >= 0.10:
+            # Keep strictly informational note; DO NOT flag as discrepancy because unified screening basis is Annual OCF - CapEx!
             cf_detail.vendor_diff_note = (
-                f"標準年度 FCF (OCF − CapEx) 為 ${cf_detail.annual_fcf/1e9:.2f}B，"
-                f"與 Yahoo Levered FCF (${yh_levered_fcf/1e9:.2f}B) 存在口徑差異；本系統預設採用標準 FCF。"
+                f"本系統已統一採用標準年度 FCF (OCF − CapEx = ${cf_detail.annual_fcf/1e9:.2f}B) 作為初篩與評分口徑；"
+                f"Yahoo Levered FCF (${yh_levered_fcf/1e9:.2f}B) 僅作外部參考，不列為異常差異。"
             )
-            discrepancies.append(f"FCF 口徑差異：標準年度 FCF (${cf_detail.annual_fcf/1e9:.1f}B) vs Yahoo Levered FCF (${yh_levered_fcf/1e9:.1f}B)")
 
     # --- Ratios (SEC first, strictly consistent; preserve live ratios if quoteSummary empty) ---
     sec_ok = bool(sec_bundle and not sec_bundle.get("partial_only"))
